@@ -1,6 +1,8 @@
 # Agy++ (`agy-powertools-mods-agy-plus`)
 
-面向 **Google Antigravity 2.0** 的独立增强伴生插件（兼容 `agy-powertools` 伴生 Mod 机制）。
+面向 **Google Antigravity 2.0** 的独立第三方增强伴生插件（兼容 [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) 伴生 Mod 机制）。
+
+> **非官方免责声明**：本项目为独立的第三方社区开源插件，**与 Google LLC 或 Antigravity 官方无关，未获官方背书或赞助**。本插件仅用于本地界面排版与输入交互体验增强，不修改官方程序文件或安装目录，不绕过任何额度、权限、沙盒、付费或鉴权限制。插件依赖客户端运行态界面结构与本地 DevTools 接口，官方版本更新可能导致部分功能失效，请自行评估并承担使用风险（Use at your own risk）。
 
 - **零侵入**：绝不修改 Antigravity 客户端或 `agy-powertools` 的任何源码文件。
 - **开箱即用**：仓库内置预构建的 `data/i18n-overlay.json`（4,663 条经 AI 审校与 ICU/占位符校验的离线补译词典）及 `data/custom-i18n.preset.json`。
@@ -146,6 +148,11 @@ npm run sync:i18n:bundled
 
 - 插件主服务仅监听本地回环地址（`127.0.0.1`），通过随机 Token 鉴权，不上传任何会话内容。
 - 仅在用户开启插件市场实时翻译或手动执行 `npm run sync:i18n` 时，才会向 Google Translate 公开接口发送待翻译的界面/插件英文短语。
+
+## 致谢与第三方许可声明（Acknowledgments）
+
+- 感谢 [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools)（`MIT License`，`Copyright (c) 2026 WhiteBr1ck and contributors`）开放了 `agy-powertools-mods-*` 伴生扩展机制与 `custom-i18n.json` 自定义词典接口。
+- 本项目内置的 `data/i18n-overlay.json` 中，部分受限标签与大小写/省略号变体词条（约 202 条）复用了 `agy-powertools` 的 MIT 协议中文译文，以避免机翻覆盖其精校译文。完整版权与许可保留声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 
 ## License
 
