@@ -281,13 +281,97 @@ function getCachedBundleSource() {
   return { combined, hash };
 }
 
+export function buildI18nPreloadScript(entries, enabled = true) {
+  if (!enabled || !entries || typeof entries !== 'object' || Array.isArray(entries)) return '';
+  if (Object.keys(entries).length === 0) return '';
+  return `(() => {
+  try {
+    if (globalThis.__agyPlusPreloadInstalled) return;
+    globalThis.__agyPlusPreloadInstalled = true;
+    const OVERLAY = ${JSON.stringify(entries)};
+    const SUB_LIST_RE = /^\\d+\\s+(?:subagents?|background tasks?|tasks?|timers?|agents?)(?:,\\s*\\d+\\s+(?:subagents?|background tasks?|tasks?|timers?|agents?))*$/i;
+    const formatLocal = (tpl, subs, opts) => {
+      if (typeof tpl !== 'string' || !tpl) return '';
+      const base = opts?.escapeLt ? tpl.replace(/</g, '&lt;') : tpl;
+      if (!base.includes('$')) return base;
+      const arr = Array.isArray(subs) ? subs : (subs !== undefined && subs !== null ? [subs] : []);
+      return base.replace(/\\$(\\$|(\\d+))/g, (_, tok, num) => {
+        if (tok === '$') return '$';
+        const idx = Number(num) - 1;
+        if (idx < 0 || idx >= arr.length || arr[idx] === undefined || arr[idx] === null) return '';
+        const val = String(arr[idx]);
+        const tr = val.trim();
+        if (!SUB_LIST_RE.test(tr)) return val;
+        const loc = tr
+          .replace(/(\\d+)\\s+subagents?/gi, '$1 个子智能体')
+          .replace(/(\\d+)\\s+background tasks?/gi, '$1 个后台任务')
+          .replace(/(\\d+)\\s+tasks?/gi, '$1 个任务')
+          .replace(/(\\d+)\\s+timers?/gi, '$1 个计时器')
+          .replace(/(\\d+)\\s+agents?/gi, '$1 个智能体')
+          .replace(/,\\s*/g, '、');
+        return val.replace(tr, loc);
+      });
+    };
+    const isZh = () => {
+      const lang = globalThis.__agyInitialSettings?.language;
+      return typeof lang === 'string' && lang ? (lang !== 'en' && lang.startsWith('zh')) : true;
+    };
+    const wrapI18n = obj => {
+      if (!obj || typeof obj.getMessage !== 'function') return obj;
+      if (obj.getMessage.__agyPlusPreloadOrig) return obj;
+      const orig = obj.getMessage;
+      const wrapped = function agyPlusPreloadGetMessage(id, subs, opts) {
+        try {
+          if (!isZh() || typeof id !== 'string') return orig.call(this, id, subs, opts);
+          if (!Object.prototype.hasOwnProperty.call(OVERLAY, id)) return orig.call(this, id, subs, opts);
+          const tpl = OVERLAY[id];
+          if (!tpl) return orig.call(this, id, subs, opts);
+          const out = formatLocal(tpl, subs, opts);
+          if (!out) return orig.call(this, id, subs, opts);
+          const lang = globalThis.__agyInitialSettings?.language;
+          return lang === 'zh-TW' && typeof globalThis.__agyToZhTw === 'function'
+            ? globalThis.__agyToZhTw(out)
+            : out;
+        } catch {
+          return orig.call(this, id, subs, opts);
+        }
+      };
+      wrapped.__agyPlusPreloadOrig = orig;
+      try {
+        obj.getMessage = wrapped;
+      } catch {
+        try {
+          Object.defineProperty(obj, 'getMessage', { value: wrapped, writable: true, enumerable: true, configurable: true });
+        } catch {}
+      }
+      return obj;
+    };
+    const ch = globalThis.chrome ?? (globalThis.chrome = {});
+    if (ch.i18n) {
+      wrapI18n(ch.i18n);
+      return;
+    }
+    const desc = Object.getOwnPropertyDescriptor(ch, 'i18n');
+    if (desc && !desc.configurable) return;
+    let currentI18n = ch.i18n;
+    Object.defineProperty(ch, 'i18n', {
+      configurable: true,
+      enumerable: true,
+      get() { return currentI18n; },
+      set(val) { currentI18n = wrapI18n(val); }
+    });
+  } catch {}
+})();`;
+}
+
 export function buildRendererBundle({
   apiOrigin,
   apiToken,
   settings,
   quotaSnapshot = null,
   conversationMap = {},
-  availableModels = DEFAULT_DISCOVERED_MODELS
+  availableModels = DEFAULT_DISCOVERED_MODELS,
+  initialI18nOverlay = null
 }) {
   const { combined, hash } = getCachedBundleSource();
   const expr = `(() => {
@@ -306,6 +390,7 @@ ${combined}
     initialQuota: ${JSON.stringify(quotaSnapshot)},
     initialConversationMap: ${JSON.stringify(conversationMap)},
     initialAvailableModels: ${JSON.stringify(availableModels)},
+    initialI18nOverlay: ${JSON.stringify(initialI18nOverlay)},
     apiOrigin: ${JSON.stringify(apiOrigin)},
     apiToken: ${JSON.stringify(apiToken)},
     FONT_BOUNDS,
@@ -503,17 +588,21 @@ async function startSidecar() {
   let lastSettingsHash = createHash('sha256').update(JSON.stringify(currentSettings)).digest('hex').slice(0, 12);
   let lastQuotaStamp = fileStamp(PT_QUOTA_PATH);
   let lastOverlayStamp = overlayStamp();
+  let lastOverlayPreloadEnabled = Boolean(currentSettings.enabled && currentSettings.betterUi?.nativeI18nOverlayEnabled !== false);
   let currentQuota = readLatestQuotaSnapshot();
   let currentConvMap = {};
   let lastConvMapHash = '';
   let lastConvSyncAt = 0;
+  let convSyncInFlight = false;
   let marketplaceCache = loadTranslationCache(MARKETPLACE_CACHE_PATH);
-  let availableModels = await discoverAvailableModels();
-  let modelsDiscoveredLive = Boolean(resolveConversationServiceEnv(process.env)) && availableModels.length > 0 && availableModels !== DEFAULT_DISCOVERED_MODELS;
+  let availableModels = [...DEFAULT_DISCOVERED_MODELS];
+  let modelsDiscoveredLive = false;
+  let modelsDiscoveryInFlight = false;
   let cachedOverlayStamp = '';
   let cachedOverlayEntries = {};
   let syncingTargets = false;
   let pollTimer = 0;
+  let fastBootUntil = Date.now() + 20000;
   const activeTitleRegens = new Set();
 
   function loadI18nOverlayCached() {
@@ -760,6 +849,65 @@ async function startSidecar() {
     });
   });
 
+  async function syncPreloadScript(entry) {
+    if (!entry || entry.client.closed) return;
+    if (entry.preloadScriptId) {
+      try {
+        await entry.client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.preloadScriptId });
+      } catch {}
+      entry.preloadScriptId = '';
+    }
+    const enabled = Boolean(currentSettings.enabled && currentSettings.betterUi?.nativeI18nOverlayEnabled !== false);
+    const src = buildI18nPreloadScript(loadI18nOverlayCached(), enabled);
+    if (!src) return;
+    try {
+      const res = await entry.client.send('Page.addScriptToEvaluateOnNewDocument', { source: src });
+      if (res?.identifier) entry.preloadScriptId = res.identifier;
+    } catch {}
+  }
+
+  function refreshModelsInBackground() {
+    if (shuttingDown || modelsDiscoveredLive || modelsDiscoveryInFlight) return;
+    if (!resolveConversationServiceEnv(process.env)) return;
+    modelsDiscoveryInFlight = true;
+    void discoverAvailableModels()
+      .then(list => {
+        if (shuttingDown || !Array.isArray(list) || list.length === 0) return;
+        availableModels = list;
+        modelsDiscoveredLive = true;
+        const expr = `globalThis.__agyPlus?.applyAvailableModels?.(${JSON.stringify(availableModels)});`;
+        for (const entry of clients.values()) {
+          void entry.client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        modelsDiscoveryInFlight = false;
+      });
+  }
+
+  function syncConversationMapBackground() {
+    if (shuttingDown || convSyncInFlight) return;
+    convSyncInFlight = true;
+    void fetchConversationMap()
+      .then(freshMap => {
+        if (shuttingDown || !freshMap) return;
+        const nextHash = createHash('sha256').update(JSON.stringify(freshMap)).digest('hex').slice(0, 12);
+        if (nextHash !== lastConvMapHash) {
+          lastConvMapHash = nextHash;
+          currentConvMap = freshMap;
+          const expr = `globalThis.__agyPlus?.applyConversationMap?.(${JSON.stringify(currentConvMap)});`;
+          for (const entry of clients.values()) {
+            void entry.client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        convSyncInFlight = false;
+      });
+  }
+
   async function syncTargets() {
     if (shuttingDown || syncingTargets) return;
     syncingTargets = true;
@@ -793,6 +941,10 @@ async function startSidecar() {
     const settingsChanged = nextSettingsHash !== lastSettingsHash;
     if (settingsChanged) lastSettingsHash = nextSettingsHash;
 
+    const nextPreloadEnabled = Boolean(currentSettings.enabled && currentSettings.betterUi?.nativeI18nOverlayEnabled !== false);
+    const preloadEnabledChanged = nextPreloadEnabled !== lastOverlayPreloadEnabled;
+    if (preloadEnabledChanged) lastOverlayPreloadEnabled = nextPreloadEnabled;
+
     const nextQuotaStamp = fileStamp(PT_QUOTA_PATH);
     let quotaChanged = false;
     if (nextQuotaStamp !== lastQuotaStamp) {
@@ -808,21 +960,10 @@ async function startSidecar() {
       overlayChanged = true;
     }
 
-    let convMapChanged = false;
     const now = Date.now();
     if (now - lastConvSyncAt >= 12000) {
       lastConvSyncAt = now;
-      try {
-        const freshMap = await fetchConversationMap();
-        if (freshMap) {
-          const nextHash = createHash('sha256').update(JSON.stringify(freshMap)).digest('hex').slice(0, 12);
-          if (nextHash !== lastConvMapHash) {
-            lastConvMapHash = nextHash;
-            currentConvMap = freshMap;
-            convMapChanged = true;
-          }
-        }
-      } catch {}
+      syncConversationMapBackground();
     }
 
     const { hash } = getCachedBundleSource();
@@ -850,12 +991,14 @@ async function startSidecar() {
         clients.delete(target.id);
         entry = null;
       }
+      let isNewEntry = false;
       if (!entry) {
         try {
           const client = new SimpleCdpClient(target.webSocketDebuggerUrl);
           await client.connect();
-          entry = { client, hash: '' };
+          entry = { client, hash: '', preloadScriptId: '' };
           clients.set(target.id, entry);
+          isNewEntry = true;
         } catch {
           continue;
         }
@@ -864,6 +1007,9 @@ async function startSidecar() {
         try {
           await entry.client.send('Runtime.evaluate', { expression: getExpr(), returnByValue: true });
           entry.hash = hash;
+          if (isNewEntry || overlayChanged || preloadEnabledChanged) {
+            void syncPreloadScript(entry);
+          }
         } catch {
           entry.client.close();
           clients.delete(target.id);
@@ -876,7 +1022,13 @@ async function startSidecar() {
           });
           if (!check?.result?.value) {
             await entry.client.send('Runtime.evaluate', { expression: getExpr(), returnByValue: true });
+            if (isNewEntry || overlayChanged || preloadEnabledChanged) {
+              void syncPreloadScript(entry);
+            }
           } else {
+            if (overlayChanged || preloadEnabledChanged) {
+              void syncPreloadScript(entry);
+            }
             if (settingsChanged) {
               await entry.client.send('Runtime.evaluate', {
                 expression: `globalThis.__agyPlus?.applyRemoteSettings?.(${JSON.stringify(currentSettings)});`
@@ -885,11 +1037,6 @@ async function startSidecar() {
             if (quotaChanged) {
               await entry.client.send('Runtime.evaluate', {
                 expression: `globalThis.__agyPlus?.applyQuotaSnapshot?.(${JSON.stringify(currentQuota)});`
-              });
-            }
-            if (convMapChanged) {
-              await entry.client.send('Runtime.evaluate', {
-                expression: `globalThis.__agyPlus?.applyConversationMap?.(${JSON.stringify(currentConvMap)});`
               });
             }
             if (overlayChanged) {
@@ -911,15 +1058,37 @@ async function startSidecar() {
         clients.delete(id);
       }
     }
+    if (clients.size === 0 && fastBootUntil < Date.now() - 4000) {
+      fastBootUntil = Date.now() + 20000;
+    }
+  }
+
+  function scheduleNextPoll() {
+    if (shuttingDown) return;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
+    const delayMs = (clients.size === 0 && Date.now() < fastBootUntil) ? 250 : 4000;
+    pollTimer = setTimeout(() => {
+      pollTimer = 0;
+      void syncTargets().finally(scheduleNextPoll);
+    }, delayMs);
   }
 
   async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; }
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
     // Notify all connected renderers concurrently with a short timeout
     await Promise.allSettled(
       [...clients.values()].map(async entry => {
+        try {
+          if (entry.preloadScriptId) {
+            await Promise.race([
+              entry.client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.preloadScriptId }),
+              new Promise(res => setTimeout(res, 800))
+            ]);
+            entry.preloadScriptId = '';
+          }
+        } catch {}
         try {
           await Promise.race([
             entry.client.send('Runtime.evaluate', { expression: 'globalThis.__agyPlus?.dispose?.()' }),
@@ -946,7 +1115,8 @@ async function startSidecar() {
   process.on('SIGTERM', () => { void shutdown(); });
 
   await syncTargets();
-  pollTimer = setInterval(() => { void syncTargets(); }, 4000);
+  refreshModelsInBackground();
+  scheduleNextPoll();
 }
 
 const isDirectRun = (() => {

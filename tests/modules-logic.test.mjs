@@ -6,6 +6,7 @@ import { positionFixedOverlay } from '../lib/modules/dom-utils.js';
 import { createNativeI18nOverlayModule } from '../lib/modules/native-i18n-overlay.js';
 import { DEFAULT_SETTINGS } from '../lib/settings.mjs';
 import { regenerateConversationTitle } from '../lib/title-generator.mjs';
+import { buildI18nPreloadScript, buildRendererBundle } from '../sidecars/agy-plus/main.mjs';
 
 test('title-generator: rejects overwrite when empty originalTitle is manually renamed during generation', async () => {
   const sampleJsonl = [
@@ -125,4 +126,93 @@ test('native-i18n-overlay: wraps chrome.i18n.getMessage, respects custom-i18n pr
     globalThis.__agyCustomI18n = origCustom;
     globalThis.__agyInitialSettings = origLang;
   }
+});
+
+test('native-i18n-overlay: uses getInitialI18nOverlay synchronously without calling fetchI18nOverlay', () => {
+  const origChrome = globalThis.chrome;
+  const origLang = globalThis.__agyInitialSettings;
+  let fetchCalls = 0;
+
+  globalThis.chrome = { i18n: { getMessage: id => (id === '8510920390062116456' ? 'Find' : '') } };
+  globalThis.__agyInitialSettings = { language: 'zh-CN' };
+
+  try {
+    const mod = createNativeI18nOverlayModule({
+      getSettings: () => DEFAULT_SETTINGS,
+      formatI18nTemplate,
+      getInitialI18nOverlay: () => ({ '8510920390062116456': '查找' }),
+      fetchI18nOverlay: async () => { fetchCalls += 1; return { ok: true, entries: {} }; }
+    });
+    mod.mount();
+    assert.equal(globalThis.chrome.i18n.getMessage('8510920390062116456'), '查找');
+    assert.equal(fetchCalls, 0);
+    mod.dispose();
+  } finally {
+    globalThis.chrome = origChrome;
+    globalThis.__agyInitialSettings = origLang;
+  }
+});
+
+test('buildI18nPreloadScript: intercepts chrome.i18n assignment, hands off cleanly without double-wrap, and restores original on dispose', () => {
+  const origChrome = globalThis.chrome;
+  const origInstalled = globalThis.__agyPlusPreloadInstalled;
+  const origLang = globalThis.__agyInitialSettings;
+
+  delete globalThis.__agyPlusPreloadInstalled;
+  globalThis.chrome = {};
+  globalThis.__agyInitialSettings = { language: 'zh-CN' };
+
+  try {
+    assert.equal(buildI18nPreloadScript({}, true), '');
+    assert.equal(buildI18nPreloadScript({ '8510920390062116456': '查找' }, false), '');
+
+    const preloadSrc = buildI18nPreloadScript({
+      '8510920390062116456': '查找',
+      '8020515995033745951': '等待 $1'
+    }, true);
+    assert.doesNotThrow(() => new Function(preloadSrc));
+    new Function(preloadSrc)();
+
+    const rawOrig = (id, subs) => {
+      if (id === '8510920390062116456') return 'Find';
+      if (id === '8020515995033745951') return `Waiting on ${subs?.[0] || ''}`;
+      return '';
+    };
+    globalThis.chrome.i18n = { getMessage: rawOrig };
+
+    // Preload wrapper intercepts immediately on assignment
+    assert.equal(globalThis.chrome.i18n.getMessage('8510920390062116456'), '查找');
+    assert.equal(globalThis.chrome.i18n.getMessage('8020515995033745951', ['1 subagent']), '等待 1 个子智能体');
+    assert.equal(globalThis.chrome.i18n.getMessage.__agyPlusPreloadOrig, rawOrig);
+
+    // Formal module unwraps preload marker and restores true rawOrig on dispose
+    const mod = createNativeI18nOverlayModule({
+      getSettings: () => DEFAULT_SETTINGS,
+      formatI18nTemplate,
+      getInitialI18nOverlay: () => ({ '8510920390062116456': '查找', '8020515995033745951': '等待 $1' })
+    });
+    mod.mount();
+    assert.equal(globalThis.chrome.i18n.getMessage.name, 'agyPlusGetMessage');
+    assert.equal(globalThis.chrome.i18n.getMessage('8510920390062116456'), '查找');
+
+    mod.dispose();
+    assert.equal(globalThis.chrome.i18n.getMessage, rawOrig);
+    assert.equal(globalThis.chrome.i18n.getMessage('8510920390062116456'), 'Find');
+  } finally {
+    globalThis.chrome = origChrome;
+    globalThis.__agyPlusPreloadInstalled = origInstalled;
+    globalThis.__agyInitialSettings = origLang;
+  }
+});
+
+test('buildRendererBundle: compiles valid JS when initialI18nOverlay is inlined', () => {
+  const { hash, expr } = buildRendererBundle({
+    apiOrigin: 'http://127.0.0.1:12345',
+    apiToken: 'test-token',
+    settings: DEFAULT_SETTINGS,
+    initialI18nOverlay: { '8510920390062116456': '查找' }
+  });
+  assert.equal(hash.length, 16);
+  assert.doesNotThrow(() => new Function(expr));
+  assert.match(expr, /initialI18nOverlay:\s*\{"8510920390062116456":"查找"\}/);
 });
