@@ -1,5 +1,4 @@
 ﻿param(
-  [switch]$NoCustomI18n,
   [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -11,7 +10,6 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
 
 $scriptPath = Join-Path $PSScriptRoot 'scripts\install.mjs'
 $nodeArgs = @($scriptPath)
-if ($NoCustomI18n) { $nodeArgs += '--no-custom-i18n' }
 if ($DryRun) { $nodeArgs += '--dry-run' }
 
 & node @nodeArgs

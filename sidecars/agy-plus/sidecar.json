@@ -9,7 +9,7 @@
   },
   "restart_policy": "always",
   "display_name": "Agy++",
-  "description": "Agy++ 伴生服务：提供双字号、官方实时额度、Codex 粘贴/右键、侧栏着色、标题重新生成、插件市场翻译与原生词表源头补译。",
+  "description": "Agy++ 伴生服务：提供双字号、官方实时额度、Codex 粘贴/右键、侧栏着色、标题重新生成、UI 精修与插件市场简介中文翻译。",
   "has_web_ui": false,
   "agent_permissions": {
     "allows_user_interactions": false

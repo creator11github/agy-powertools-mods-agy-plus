@@ -57,7 +57,7 @@ test('sidecar quota snapshot: selects latest observedAt across multiple accounts
   }
 });
 
-test('sidecar buildRendererBundle: caches hash cleanly, compiles all 10 modules', () => {
+test('sidecar buildRendererBundle: caches hash cleanly, compiles all 9 active modules', () => {
   const a = buildRendererBundle({ apiOrigin: 'http://127.0.0.1:1', apiToken: 't', settings: DEFAULT_SETTINGS });
   const b = buildRendererBundle({ apiOrigin: 'http://127.0.0.1:2', apiToken: 't2', settings: DEFAULT_SETTINGS });
   assert.equal(a.hash, b.hash);
@@ -71,11 +71,11 @@ test('sidecar buildRendererBundle: caches hash cleanly, compiles all 10 modules'
     'createQuickPolishModule',
     'createSidebarColoringModule',
     'createTitleRegeneratorModule',
-    'createMarketplaceTranslateModule',
-    'createNativeI18nOverlayModule'
+    'createMarketplaceTranslateModule'
   ]) {
     assert.match(a.expr, new RegExp(name));
   }
+  assert.doesNotMatch(a.expr, /createNativeI18nOverlayModule/);
 });
 
 test('marketplace-shared: deduplicated single-source dict & consistent filtering', () => {

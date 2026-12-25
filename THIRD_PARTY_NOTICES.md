@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This project interacts with and includes a small subset of zh-CN localization strings adapted from the following open-source project to prevent machine translations from overriding its existing translations.
+This project is compatible with the companion mod convention of the following open-source project. It no longer bundles or redistributes any `zh-CN` localization strings from it (Antigravity `v2.43.1+` ships official Simplified Chinese natively).
 
 ## agy-powertools
 
@@ -8,8 +8,7 @@ This project interacts with and includes a small subset of zh-CN localization st
 - License: MIT License
 - Copyright: Copyright (c) 2026 WhiteBr1ck and contributors
 - Usage in this repository:
-  - Compatibility with the `agy-powertools-mods-*` companion mod mechanism and `custom-i18n.json` loader interface.
-  - Reuse of ~202 scoped label and case/ellipsis variant zh-CN entries inside `data/i18n-overlay.json` (plus alignment with existing glossary terms).
+  - Compatibility with the `agy-powertools-mods-*` companion mod naming and discovery convention.
 
 Full MIT License text for `agy-powertools`:
 

@@ -25,7 +25,6 @@ jobs:
         run: |
           node --check sidecars/agy-plus/main.mjs
           node --check scripts/install.mjs
-          node --check scripts/sync-i18n-overlay.mjs
 
       - name: Run unit tests
         run: npm test

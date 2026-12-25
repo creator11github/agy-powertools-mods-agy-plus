@@ -6,8 +6,7 @@ import { DEFAULT_SETTINGS, FONT_BOUNDS, normalizeSettings } from '../lib/setting
 test('settings migration: legacy split toggles migrate to codexEditExperienceEnabled', () => {
   assert.equal(normalizeSettings({ codexContextMenuEnabled: false, pasteModeEnabled: false }).codexEditExperienceEnabled, false);
   assert.equal(normalizeSettings({ codexContextMenuEnabled: true, pasteModeEnabled: false }).codexEditExperienceEnabled, true);
-  assert.equal(normalizeSettings({ betterUi: { nativeI18nOverlayEnabled: false } }).betterUi.nativeI18nOverlayEnabled, false);
-  assert.equal(normalizeSettings({}).betterUi.nativeI18nOverlayEnabled, true);
+  assert.equal(Object.hasOwn(normalizeSettings({}).betterUi, 'nativeI18nOverlayEnabled'), false);
 });
 
 test('renderer runtime: incremental betterUi merge, dispose keepalive flush & stale response guard', async () => {
@@ -45,7 +44,6 @@ test('renderer runtime: incremental betterUi merge, dispose keepalive flush & st
       buildTypographyCss: () => '',
       hasRichMarkdownStructure: () => false,
       htmlToMarkdown: () => '',
-      formatI18nTemplate: s => s,
       moduleFactories: []
     });
 
@@ -115,7 +113,6 @@ test('renderer runtime: shared MutationHub dispatches to subscribers and disconn
       buildTypographyCss: () => '',
       hasRichMarkdownStructure: () => false,
       htmlToMarkdown: () => '',
-      formatI18nTemplate: s => s,
       moduleFactories: [
         ctx => {
           let unsub = null;
