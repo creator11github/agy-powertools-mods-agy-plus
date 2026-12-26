@@ -83,6 +83,54 @@ test('renderer runtime: incremental betterUi merge, dispose keepalive flush & st
   }
 });
 
+test('renderer runtime: applyRemoteSettings invalidates stale in-flight persist responses', async () => {
+  let resolvePersist;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = () => new Promise(res => { resolvePersist = res; });
+
+  try {
+    const rt = createRendererRuntime({
+      version: '1.0.0',
+      initialSettings: DEFAULT_SETTINGS,
+      apiOrigin: 'http://127.0.0.1:19999',
+      apiToken: 'tok',
+      FONT_BOUNDS,
+      TYPOGRAPHY_STYLE_ID: 'ptmod-test-typo',
+      normalizeSettings,
+      buildTypographyCss: () => '',
+      hasRichMarkdownStructure: () => false,
+      htmlToMarkdown: () => '',
+      moduleFactories: []
+    });
+
+    rt.updateSettings({ sansFontSize: 16 });
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(typeof resolvePersist, 'function');
+
+    // Newer remote settings arrive while the earlier persist request is still in-flight
+    rt.applyRemoteSettings({ ...DEFAULT_SETTINGS, sansFontSize: 20 });
+    assert.equal(rt.getSettings().sansFontSize, 20);
+
+    // Stale persist response returning sansFontSize=16 must NOT overwrite 20
+    resolvePersist({
+      ok: true,
+      json: async () => ({ settings: normalizeSettings({ ...DEFAULT_SETTINGS, sansFontSize: 16 }) })
+    });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(rt.getSettings().sansFontSize, 20);
+
+    // Unsaved local pendingPatch must not snap back when an older remote broadcast arrives
+    rt.updateSettings({ sansFontSize: 18 });
+    rt.applyRemoteSettings({ ...DEFAULT_SETTINGS, sansFontSize: 16, codeFontSize: 14 });
+    assert.equal(rt.getSettings().sansFontSize, 18);
+    assert.equal(rt.getSettings().codeFontSize, 14);
+
+    rt.dispose();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 test('renderer runtime: shared MutationHub dispatches to subscribers and disconnects on dispose', () => {
   const origMO = globalThis.MutationObserver;
   const origDoc = globalThis.document;

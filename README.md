@@ -18,10 +18,10 @@
 | `settings-page` | 在设置页挂载独立 **Agy++** 分区，支持各模块开关、配色、标题模型与译文缓存管理 |
 | `paste-mode` | Codex 风格智能粘贴：富文本自动转干净 GFM Markdown（大文本自动礼让 Powertools） |
 | `context-menu` | 输入框与消息右键菜单增强（无损保留 Powertools 原生菜单项） |
-| `sidebar-quota` | 左侧栏实时额度卡片：直连官方 Redux `modelQuotaApi` 与 `cloudCodeService.retrieveUserQuotaSummary` |
-| `quick-polish` | UI 精修：长消息折叠（>12 行）、模型与 `+` 菜单加宽、附件缩略图 88×88、「极速 / 完全访问」危险红警示、排队消息按钮放大（28×28px）与项目拖拽槽位 0 修复 |
+| `sidebar-quota` | 左侧栏底部设置行实时额度环（零额外占高）：自动跟随当前模型、点击切组、悬停查看 5h/周限额与重置倒计时，直连官方 Redux `modelQuotaApi` 与 `cloudCodeService.retrieveUserQuotaSummary` |
+| `quick-polish` | UI 精修：长消息折叠（>12 行）、模型与 `+` 菜单加宽、附件缩略图 88×88、「极速 / 完全访问」危险红警示、排队消息按钮放大（28×28px）、收紧侧栏冗余留白、补译相对时间标签与项目拖拽槽位 0 修复 |
 | `sidebar-coloring` | 侧栏项目 / 会话着色与圆角微调，支持自定义颜色与自动分配 |
-| `title-regenerator` | 会话标题一键重新生成（基于本地会话记录与轻量模型，自动清理临时会话并防止覆盖手动修改） |
+| `title-regenerator` | 会话标题一键重新生成（直接调用 Powertools 自定义 AI 供应商，无需隐藏临时会话或拦截通知，并防止覆盖手动修改） |
 | `marketplace-translate` | 插件市场第三方插件简介与详情正文批量翻译（内置常用词典 + 磁盘缓存 + 保护品牌与代码标识符） |
 
 > **附带规则 `rules/AGENTS.md`**：安装后默认启用简体中文过程状态（`update_focus`/`update_steps`/`toolSummary`）与新会话自动起中文标题规则。如不需要，可直接删除安装目录下的 `rules/AGENTS.md`。

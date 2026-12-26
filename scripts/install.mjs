@@ -1,4 +1,4 @@
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,17 +18,23 @@ const CONFIG_PATH = join(GEMINI_ROOT, 'config', 'config.json');
 function atomicWriteJson(filePath, data) {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  renameSync(tmp, filePath);
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    throw err;
+  }
 }
 
 function sameDir(a, b) {
   if (!existsSync(a) || !existsSync(b)) return false;
-  try {
-    return realpathSync(a) === realpathSync(b);
-  } catch {
-    return resolve(a).toLowerCase() === resolve(b).toLowerCase();
-  }
+  const norm = p => {
+    let resolved = resolve(p);
+    try { resolved = realpathSync(p); } catch {}
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  return norm(a) === norm(b);
 }
 
 function shouldCopyEntry(srcPath) {
@@ -49,7 +55,11 @@ function registerPlugin() {
   let cfg = {};
   if (existsSync(CONFIG_PATH)) {
     try {
-      cfg = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+      const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('根节点不是有效的 JSON 对象');
+      }
+      cfg = parsed;
     } catch (err) {
       throw new Error(`现有配置文件解析失败 (${CONFIG_PATH}): ${err?.message || err}`);
     }
@@ -58,7 +68,7 @@ function registerPlugin() {
   const nextPlugins = cfg.plugins && typeof cfg.plugins === 'object' && !Array.isArray(cfg.plugins)
     ? { ...cfg.plugins }
     : {};
-  const existingEntry = nextPlugins[PLUGIN_ID] && typeof nextPlugins[PLUGIN_ID] === 'object'
+  const existingEntry = nextPlugins[PLUGIN_ID] && typeof nextPlugins[PLUGIN_ID] === 'object' && !Array.isArray(nextPlugins[PLUGIN_ID])
     ? nextPlugins[PLUGIN_ID]
     : {};
   const alreadyEnabled = existingEntry.enabled === true;

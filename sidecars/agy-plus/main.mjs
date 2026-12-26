@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_SETTINGS, normalizeSettings, PLUGIN_ID } from '../../lib/settings.mjs';
-import { callConversationService, regenerateConversationTitle, resolveConversationServiceEnv } from '../../lib/title-generator.mjs';
+import { callConversationService, listPowertoolsProviderModels, regenerateConversationTitle, resolveConversationServiceEnv } from '../../lib/title-generator.mjs';
 import { clearTranslationCache, loadTranslationCache, translateMarketplaceBatch } from '../../lib/marketplace-translator.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -14,7 +14,9 @@ const PLUGIN_ROOT = resolve(dirname(__filename), '..', '..');
 const GEMINI_ROOT = join(homedir(), '.gemini');
 const CONFIG_PATH = join(GEMINI_ROOT, 'config', 'config.json');
 const DATA_DIR = join(GEMINI_ROOT, 'antigravity', 'plugin_data', PLUGIN_ID);
-const PT_QUOTA_PATH = join(GEMINI_ROOT, 'antigravity', 'plugin_data', 'agy-powertools', 'quota-snapshots.json');
+const PT_DATA_DIR = join(GEMINI_ROOT, 'antigravity', 'plugin_data', 'agy-powertools');
+const PT_QUOTA_PATH = join(PT_DATA_DIR, 'quota-snapshots.json');
+const PT_AI_PROVIDERS_PATH = join(PT_DATA_DIR, 'ai-providers.json');
 const SETTINGS_PATH = join(DATA_DIR, 'settings.json');
 const PID_PATH = join(DATA_DIR, 'runtime.pid');
 const TITLE_LOG_PATH = join(DATA_DIR, 'title-regen.log');
@@ -34,7 +36,7 @@ function ensureDataDir() {
 let atomicWriteSeq = 0;
 
 function atomicWriteJson(filePath, data) {
-  ensureDataDir();
+  mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`;
   try {
     writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
@@ -155,53 +157,6 @@ function stripEsmSyntax(source) {
     .replace(/^\s*export\s+(?=(?:const|let|var|function|async\s+function|class)\b)/gm, '');
 }
 
-const DEFAULT_DISCOVERED_MODELS = Object.freeze([
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash-tiered',
-  'gemini-4-carbon-low',
-  'gemini-4-carbon-medium',
-  'gemini-4-carbon-high',
-  'gemini-4-neon-low',
-  'gemini-4-neon-medium',
-  'gemini-4-neon-high',
-  'gemini-4-neon-xhigh',
-  'gemini-helium-low',
-  'gemini-helium-medium',
-  'gemini-helium-high',
-  'gemini-4-hydrogen-low',
-  'gemini-4-hydrogen-medium',
-  'gemini-4-hydrogen-high',
-  'gemini-4-hydrogen-xhigh',
-  'claude-sonnet-5-5-low',
-  'claude-sonnet-5-5-medium',
-  'claude-sonnet-5-5-high',
-  'claude-opus-5-5-low',
-  'claude-opus-5-5-medium',
-  'claude-opus-5-5-high'
-]);
-
-async function discoverAvailableModels(env = process.env) {
-  if (!resolveConversationServiceEnv(env)) return [...DEFAULT_DISCOVERED_MODELS];
-  try {
-    const created = await callConversationService('CreateConversation', { title: '[probe]', model: '__agy_plus_probe__' }, { env, timeoutMs: 3000 });
-    const strayId = String(created?.conversation?.id || created?.id || '').trim();
-    if (strayId) {
-      await callConversationService('DeleteConversation', { conversationId: strayId }, { env, timeoutMs: 3000 }).catch(() => {});
-    }
-  } catch (err) {
-    const msg = String(err?.message || '');
-    const m = /available models:\s*([^(]+)/i.exec(msg);
-    if (m) {
-      const list = m[1]
-        .split(',')
-        .map(s => s.trim())
-        .filter(s => /^[a-z0-9][a-z0-9._-]{1,79}$/i.test(s) && !s.includes('tiered'));
-      if (list.length > 0) return list;
-    }
-  }
-  return [...DEFAULT_DISCOVERED_MODELS];
-}
-
 function openExternalInSystemBrowser(rawUrl) {
   try {
     const u = new URL(String(rawUrl || ''));
@@ -265,7 +220,7 @@ export function buildRendererBundle({
   settings,
   quotaSnapshot = null,
   conversationMap = {},
-  availableModels = DEFAULT_DISCOVERED_MODELS
+  availableModels = []
 }) {
   const { combined, hash } = getCachedBundleSource();
   const expr = `(() => {
@@ -468,6 +423,221 @@ function isTargetEligible(target) {
   return true;
 }
 
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  if (res.headersSent || res.destroyed) return;
+  const headers = { 'Content-Type': 'application/json', ...extraHeaders };
+  if (statusCode === 413) headers.Connection = 'close';
+  res.writeHead(statusCode, headers);
+  res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req, maxBytes = 65536) {
+  return new Promise((res, rej) => {
+    let settled = false;
+    let tooLarge = false;
+    let totalBytes = 0;
+    const chunks = [];
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      fn(val);
+    };
+    req.on('data', chunk => {
+      if (tooLarge) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        req.pause();
+        const err = new Error('Body too large');
+        err.statusCode = 413;
+        done(rej, err);
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (tooLarge || settled) return;
+      const body = Buffer.concat(chunks).toString('utf8');
+      try {
+        done(res, JSON.parse(body || '{}'));
+      } catch {
+        const err = new Error('Invalid JSON');
+        err.statusCode = 400;
+        done(rej, err);
+      }
+    });
+    req.on('error', err => done(rej, err));
+    req.on('aborted', () => done(rej, new Error('Request aborted')));
+  });
+}
+
+export function createSidecarApiServer({
+  apiToken,
+  dataDir = DATA_DIR,
+  ptDataDir = PT_DATA_DIR,
+  ptQuotaPath = PT_QUOTA_PATH,
+  ptAiProvidersPath = PT_AI_PROVIDERS_PATH,
+  titleLogPath = TITLE_LOG_PATH,
+  marketplaceCachePath = MARKETPLACE_CACHE_PATH,
+  activeTitleRegens = new Set(),
+  getConversationMap = () => ({}),
+  onSettingsSaved = null,
+  onConvMapUpdated = null,
+  onModelsLoaded = null,
+  regenerateTitleFn = regenerateConversationTitle,
+  fetchConvMapFn = fetchConversationMap,
+  readClipboardFn = readWindowsClipboardHtml,
+  translateBatchFn = translateMarketplaceBatch,
+  clearCacheFn = clearTranslationCache,
+  listModelsFn = listPowertoolsProviderModels,
+  openExternalFn = openExternalInSystemBrowser
+}) {
+  const expectedAuthBuf = Buffer.from(`Bearer ${apiToken}`, 'utf8');
+  const marketplaceCache = loadTranslationCache(marketplaceCachePath);
+  let marketplaceCacheGen = 0;
+
+  function isAuthorized(authHeader) {
+    if (typeof authHeader !== 'string') return false;
+    const actualBuf = Buffer.from(authHeader, 'utf8');
+    return actualBuf.length === expectedAuthBuf.length && timingSafeEqual(actualBuf, expectedAuthBuf);
+  }
+
+  return createServer(async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (!isAuthorized(req.headers.authorization)) {
+      sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/api/settings') {
+      const settings = loadSettings(dataDir);
+      sendJson(res, 200, { ok: true, settings });
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/api/settings') {
+      try {
+        const patch = await readJsonBody(req);
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+          sendJson(res, 400, { ok: false, error: 'Settings patch must be a JSON object' });
+          return;
+        }
+        const saved = saveSettings(patch, dataDir);
+        onSettingsSaved?.(saved);
+        sendJson(res, 200, { ok: true, settings: saved });
+      } catch (err) {
+        const code = Number(err?.statusCode) || 400;
+        sendJson(res, code, { ok: false, error: err?.message || 'Invalid JSON' });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/api/quota') {
+      const quota = readLatestQuotaSnapshot(ptQuotaPath);
+      sendJson(res, 200, { ok: true, quota });
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/api/conversation-map') {
+      sendJson(res, 200, { ok: true, conversations: getConversationMap() });
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/api/regenerate-title') {
+      try {
+        const body = await readJsonBody(req);
+        const settings = loadSettings(dataDir);
+        const model = settings.betterUi?.titleModel || '';
+        const task = regenerateTitleFn(body?.conversationId, {
+          model,
+          ptDataDir,
+          logPath: titleLogPath
+        });
+        activeTitleRegens.add(task);
+        let result;
+        try {
+          result = await task;
+        } finally {
+          activeTitleRegens.delete(task);
+        }
+        if (result?.ok) {
+          // Refresh conversation map immediately after rename
+          try {
+            const fresh = await fetchConvMapFn();
+            if (fresh) onConvMapUpdated?.(fresh);
+          } catch {}
+        }
+        sendJson(res, 200, result);
+      } catch (err) {
+        const code = Number(err?.statusCode) || 500;
+        sendJson(res, code, { ok: false, outcome: 'failed', message: err?.message || '服务器内部错误' });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/api/clipboard-html') {
+      const clip = await readClipboardFn();
+      sendJson(res, 200, clip);
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/api/translate-batch') {
+      try {
+        const body = await readJsonBody(req, 262144);
+        const reqCacheGen = marketplaceCacheGen;
+        const result = await translateBatchFn(body?.texts, {
+          cachePath: marketplaceCachePath,
+          memoryCache: marketplaceCache,
+          shouldPersistCache: () => reqCacheGen === marketplaceCacheGen
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        const code = Number(err?.statusCode) || 500;
+        sendJson(res, code, { ok: false, translations: {}, error: err?.message || '翻译失败' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/api/translate-cache/clear') {
+      marketplaceCacheGen += 1;
+      for (const k of Object.keys(marketplaceCache)) delete marketplaceCache[k];
+      clearCacheFn(marketplaceCachePath);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/api/models') {
+      const models = await listModelsFn({ ptDataDir });
+      onModelsLoaded?.(models, fileStamp(ptAiProvidersPath));
+      sendJson(res, 200, { ok: true, models });
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/api/open-external') {
+      try {
+        const body = await readJsonBody(req);
+        const ok = openExternalFn(body?.url);
+        sendJson(res, ok ? 200 : 400, { ok });
+      } catch (err) {
+        const code = Number(err?.statusCode) || 400;
+        sendJson(res, code, { ok: false });
+      }
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, error: 'Not found' });
+  });
+}
+
 async function startSidecar() {
   ensureDataDir();
   writeFileSync(PID_PATH, String(process.pid), 'utf8');
@@ -478,15 +648,13 @@ async function startSidecar() {
   }
   let lastSettingsHash = createHash('sha256').update(JSON.stringify(currentSettings)).digest('hex').slice(0, 12);
   let lastQuotaStamp = fileStamp(PT_QUOTA_PATH);
+  let lastProvidersStamp = fileStamp(PT_AI_PROVIDERS_PATH);
   let currentQuota = readLatestQuotaSnapshot();
   let currentConvMap = {};
   let lastConvMapHash = '';
   let lastConvSyncAt = 0;
   let convSyncInFlight = false;
-  let marketplaceCache = loadTranslationCache(MARKETPLACE_CACHE_PATH);
-  let availableModels = [...DEFAULT_DISCOVERED_MODELS];
-  let modelsDiscoveredLive = false;
-  let modelsDiscoveryInFlight = false;
+  let availableModels = await listPowertoolsProviderModels({ ptDataDir: PT_DATA_DIR });
   let syncingTargets = false;
   let pollTimer = 0;
   let fastBootUntil = Date.now() + 20000;
@@ -511,197 +679,24 @@ async function startSidecar() {
     }
   }
 
-  function readJsonBody(req, maxBytes = 65536) {
-    return new Promise((res, rej) => {
-      let settled = false;
-      let tooLarge = false;
-      let totalBytes = 0;
-      const chunks = [];
-      const done = (fn, val) => {
-        if (settled) return;
-        settled = true;
-        fn(val);
-      };
-      req.on('data', chunk => {
-        if (tooLarge) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        totalBytes += buf.length;
-        if (totalBytes > maxBytes) {
-          tooLarge = true;
-          chunks.length = 0;
-          req.pause();
-          const err = new Error('Body too large');
-          err.statusCode = 413;
-          done(rej, err);
-          return;
-        }
-        chunks.push(buf);
-      });
-      req.on('end', () => {
-        if (tooLarge || settled) return;
-        const body = Buffer.concat(chunks).toString('utf8');
-        try {
-          done(res, JSON.parse(body || '{}'));
-        } catch {
-          const err = new Error('Invalid JSON');
-          err.statusCode = 400;
-          done(rej, err);
-        }
-      });
-      req.on('error', err => done(rej, err));
-      req.on('aborted', () => done(rej, new Error('Request aborted')));
-    });
-  }
-
-  const server = createServer(async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return;
+  const server = createSidecarApiServer({
+    apiToken,
+    activeTitleRegens,
+    getConversationMap: () => currentConvMap,
+    onSettingsSaved(next) {
+      currentSettings = next;
+      lastSettingsHash = createHash('sha256').update(JSON.stringify(next)).digest('hex').slice(0, 12);
+      void broadcastSettings(next);
+    },
+    onConvMapUpdated(fresh) {
+      currentConvMap = fresh;
+      lastConvMapHash = createHash('sha256').update(JSON.stringify(fresh)).digest('hex').slice(0, 12);
+      void broadcastConvMap(fresh);
+    },
+    onModelsLoaded(models, stamp) {
+      availableModels = models;
+      lastProvidersStamp = stamp;
     }
-    if (req.headers.authorization !== `Bearer ${apiToken}`) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
-      return;
-    }
-
-    if (req.method === 'GET' && req.url === '/api/settings') {
-      currentSettings = loadSettings();
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, settings: currentSettings }));
-      return;
-    }
-
-    if (req.method === 'POST' && req.url === '/api/settings') {
-      try {
-        const patch = await readJsonBody(req);
-        currentSettings = saveSettings(patch);
-        void broadcastSettings(currentSettings);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, settings: currentSettings }));
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err?.message || 'Invalid JSON' }));
-      }
-      return;
-    }
-
-    if (req.method === 'GET' && req.url === '/api/quota') {
-      currentQuota = readLatestQuotaSnapshot();
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, quota: currentQuota }));
-      return;
-    }
-
-    if (req.method === 'GET' && req.url === '/api/conversation-map') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, conversations: currentConvMap }));
-      return;
-    }
-
-    if (req.method === 'POST' && req.url === '/api/regenerate-title') {
-      try {
-        const body = await readJsonBody(req);
-        currentSettings = loadSettings();
-        const model = currentSettings.betterUi?.titleModel || 'flash_lite';
-        const task = regenerateConversationTitle(body.conversationId, {
-          model,
-          logPath: TITLE_LOG_PATH
-        });
-        activeTitleRegens.add(task);
-        let result;
-        try {
-          result = await task;
-        } finally {
-          activeTitleRegens.delete(task);
-        }
-        if (result?.ok) {
-          // Refresh conversation map immediately after rename
-          try {
-            const fresh = await fetchConversationMap();
-            if (fresh) {
-              currentConvMap = fresh;
-              lastConvMapHash = createHash('sha256').update(JSON.stringify(fresh)).digest('hex').slice(0, 12);
-              void broadcastConvMap(currentConvMap);
-            }
-          } catch {}
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
-      } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, outcome: 'failed', message: err?.message || '服务器内部错误' }));
-      }
-      return;
-    }
-
-    if (req.method === 'GET' && req.url === '/api/clipboard-html') {
-      const clip = await readWindowsClipboardHtml();
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(clip));
-      return;
-    }
-
-    if (req.method === 'POST' && req.url === '/api/translate-batch') {
-      try {
-        const body = await readJsonBody(req, 262144);
-        const result = await translateMarketplaceBatch(body?.texts, {
-          cachePath: MARKETPLACE_CACHE_PATH,
-          memoryCache: marketplaceCache
-        });
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
-      } catch (err) {
-        const code = Number(err?.statusCode) || 500;
-        if (!res.headersSent && !res.destroyed) {
-          const headers = { 'Content-Type': 'application/json' };
-          if (code === 413) headers.Connection = 'close';
-          res.writeHead(code, headers);
-          res.end(JSON.stringify({ ok: false, translations: {}, error: err?.message || '翻译失败' }));
-        }
-      }
-      return;
-    }
-
-    if (req.method === 'POST' && req.url === '/api/translate-cache/clear') {
-      marketplaceCache = {};
-      clearTranslationCache(MARKETPLACE_CACHE_PATH);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-
-    if (req.method === 'GET' && req.url === '/api/models') {
-      if (!modelsDiscoveredLive && resolveConversationServiceEnv(process.env)) {
-        const refreshed = await discoverAvailableModels();
-        if (refreshed.length > 0) {
-          availableModels = refreshed;
-          modelsDiscoveredLive = true;
-        }
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, models: availableModels }));
-      return;
-    }
-
-    if (req.method === 'POST' && req.url === '/api/open-external') {
-      try {
-        const body = await readJsonBody(req);
-        const ok = openExternalInSystemBrowser(body?.url);
-        res.writeHead(ok ? 200 : 400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok }));
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false }));
-      }
-      return;
-    }
-
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, error: 'Not found' }));
   });
 
   await new Promise((res, rej) => {
@@ -713,26 +708,6 @@ async function startSidecar() {
     });
   });
 
-  function refreshModelsInBackground() {
-    if (shuttingDown || modelsDiscoveredLive || modelsDiscoveryInFlight) return;
-    if (!resolveConversationServiceEnv(process.env)) return;
-    modelsDiscoveryInFlight = true;
-    void discoverAvailableModels()
-      .then(list => {
-        if (shuttingDown || !Array.isArray(list) || list.length === 0) return;
-        availableModels = list;
-        modelsDiscoveredLive = true;
-        const expr = `globalThis.__agyPlus?.applyAvailableModels?.(${JSON.stringify(availableModels)});`;
-        for (const entry of clients.values()) {
-          void entry.client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        modelsDiscoveryInFlight = false;
-      });
-  }
-
   function syncConversationMapBackground() {
     if (shuttingDown || convSyncInFlight) return;
     convSyncInFlight = true;
@@ -743,10 +718,7 @@ async function startSidecar() {
         if (nextHash !== lastConvMapHash) {
           lastConvMapHash = nextHash;
           currentConvMap = freshMap;
-          const expr = `globalThis.__agyPlus?.applyConversationMap?.(${JSON.stringify(currentConvMap)});`;
-          for (const entry of clients.values()) {
-            void entry.client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
-          }
+          void broadcastConvMap(currentConvMap);
         }
       })
       .catch(() => {})
@@ -794,6 +766,14 @@ async function startSidecar() {
       lastQuotaStamp = nextQuotaStamp;
       currentQuota = readLatestQuotaSnapshot();
       quotaChanged = true;
+    }
+
+    const nextProvidersStamp = fileStamp(PT_AI_PROVIDERS_PATH);
+    let modelsChanged = false;
+    if (nextProvidersStamp !== lastProvidersStamp) {
+      lastProvidersStamp = nextProvidersStamp;
+      availableModels = await listPowertoolsProviderModels({ ptDataDir: PT_DATA_DIR });
+      modelsChanged = true;
     }
 
     const now = Date.now();
@@ -864,6 +844,11 @@ async function startSidecar() {
                 expression: `globalThis.__agyPlus?.applyQuotaSnapshot?.(${JSON.stringify(currentQuota)});`
               });
             }
+            if (modelsChanged) {
+              await entry.client.send('Runtime.evaluate', {
+                expression: `globalThis.__agyPlus?.applyAvailableModels?.(${JSON.stringify(availableModels)});`
+              });
+            }
           }
         } catch {
           entry.client.close();
@@ -910,7 +895,7 @@ async function startSidecar() {
       })
     );
     clients.clear();
-    // Wait briefly for in-flight title regenerations to delete temporary conversations
+    // Wait briefly for in-flight title regenerations to finish
     if (activeTitleRegens.size > 0) {
       await Promise.race([
         Promise.allSettled([...activeTitleRegens]),
@@ -926,7 +911,6 @@ async function startSidecar() {
   process.on('SIGTERM', () => { void shutdown(); });
 
   await syncTargets();
-  refreshModelsInBackground();
   scheduleNextPoll();
 }
 

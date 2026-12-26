@@ -17,7 +17,6 @@ import {
 import { clampFontSize, DEFAULT_SETTINGS, normalizeSettings, PLUGIN_ID } from '../lib/settings.mjs';
 import {
   extractCompactTranscriptContext,
-  readLatestAssistantReply,
   regenerateConversationTitle,
   sanitizeGeneratedTitle
 } from '../lib/title-generator.mjs';
@@ -29,7 +28,7 @@ test('settings: defaults, bounds clamping, betterUi sanitization, and legacy mig
   assert.equal(DEFAULT_SETTINGS.codeFontSize, 13);
   assert.equal(DEFAULT_SETTINGS.sidebarQuotaEnabled, true);
   assert.equal(DEFAULT_SETTINGS.codexEditExperienceEnabled, true);
-  assert.equal(DEFAULT_SETTINGS.betterUi.titleModel, 'flash_lite');
+  assert.equal(DEFAULT_SETTINGS.betterUi.titleModel, '');
 
   assert.equal(clampFontSize(5, 'sans'), 11);
   assert.equal(clampFontSize(40, 'sans'), 22);
@@ -56,18 +55,23 @@ test('settings: defaults, bounds clamping, betterUi sanitization, and legacy mig
   assert.equal(normalized.betterUi.convBarPx, 6);
   assert.equal(normalized.betterUi.convBgAlpha, 0);
   assert.equal(normalized.betterUi.projectRadiusPx, 0);
-  assert.equal(normalized.betterUi.titleModel, 'flash_lite');
+  assert.equal(normalized.betterUi.titleModel, '');
 
-  const concreteModel = normalizeSettings({ betterUi: { titleModel: 'gemini-4-carbon-low' } });
-  assert.equal(concreteModel.betterUi.titleModel, 'gemini-4-carbon-low');
+  // Legacy built-in model ids migrate gracefully to '' (auto Powertools provider)
+  assert.equal(normalizeSettings({ betterUi: { titleModel: 'flash_lite' } }).betterUi.titleModel, '');
+  assert.equal(normalizeSettings({ betterUi: { titleModel: 'gemini-4-carbon-low' } }).betterUi.titleModel, '');
+
+  const concreteProviderRef = normalizeSettings({ betterUi: { titleModel: 'prov_demo::gemini-4-hydrogen' } });
+  assert.equal(concreteProviderRef.betterUi.titleModel, 'prov_demo::gemini-4-hydrogen');
 });
 
-test('typography CSS: font sizes only, zero color overrides, excludes xterm & icons', () => {
+test('typography CSS: font sizes only, zero color overrides, excludes xterm & icons, decouples sidebar', () => {
   const css = buildTypographyCss({ enabled: true, typographyEnabled: true, sansFontSize: 15, codeFontSize: 13 });
   assert.match(css, /--ptmod-sans-size:\s*15px;/);
   assert.match(css, /--ptmod-code-size:\s*13px;/);
   assert.match(css, /:not\(\.xterm/);
   assert.match(css, /\.google-symbols/);
+  assert.match(css, /\.bg-sidebar:has\(\[data-testid="conversation-list-sidebar"\]\)/);
   assert.equal(TYPOGRAPHY_STYLE_ID, 'ptmod-agy-plus-typography');
   assert.doesNotMatch(css, /--background\s*:|--foreground\s*:|--primary\s*:|--sidebar\s*:/);
   assert.equal(buildTypographyCss({ enabled: true, typographyEnabled: false }), '');
@@ -103,7 +107,7 @@ test('htmlToMarkdown: converts headings, emphasis, links, code blocks, nested li
   assert.match(md, /\| 名称 \| 值 \|\n\| --- \| --- \|\n\| 字号 \| 15px \|/);
 });
 
-test('title-generator: transcript extraction, title sanitization, and full state machine with guaranteed cleanup', async () => {
+test('title-generator: uses Powertools custom provider directly with zero temp conversations', async () => {
   const sampleJsonl = [
     JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\n帮我优化 Antigravity 的侧栏配色和标题生成\n</USER_REQUEST>' }),
     JSON.stringify({ type: 'GENERIC', content: 'tool noise ignored' }),
@@ -115,96 +119,123 @@ test('title-generator: transcript extraction, title sanitization, and full state
   assert.match(ctxText, /助手：已完成侧栏着色与标题重新生成模块/);
   assert.doesNotMatch(ctxText, /tool noise ignored/);
 
-  assert.equal(readLatestAssistantReply(sampleJsonl), '已完成侧栏着色与标题重新生成模块。');
   assert.equal(sanitizeGeneratedTitle('标题：「侧栏配色与标题生成优化」。'), '侧栏配色与标题生成优化');
   assert.equal(sanitizeGeneratedTitle('""'), '');
   assert.equal(sanitizeGeneratedTitle('请根据以下对话摘要，生成一个简洁、准确的简体中文会话标题。'), '');
 
-  // 1. Busy conversation must refuse cleanly without creating temp conversation
-  let createdTemp = false;
+  const mockProvider = {
+    ok: true,
+    providerId: 'prov_test',
+    providerName: 'Test Gemini',
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    apiKey: 'secret-test-key',
+    model: 'gemini-4-hydrogen'
+  };
+
+  // 1. Busy conversation must refuse cleanly without calling provider
+  let calledProviderOnBusy = false;
+  let calledTempConv = false;
   const busyRes = await regenerateConversationTitle('c1', {
     callService: async m => {
+      if (m === 'CreateConversation' || m === 'DeleteConversation') calledTempConv = true;
       if (m === 'GetConversation') return { state: { runState: 'RUN_STATE_RUNNING' }, annotations: { title: '旧标题' } };
-      if (m === 'CreateConversation') createdTemp = true;
       return {};
     },
     readTranscript: () => sampleJsonl,
-    sleep: async () => {}
+    resolveProvider: async () => mockProvider,
+    completeFn: async () => { calledProviderOnBusy = true; return '标题'; }
   });
   assert.equal(busyRes.ok, false);
   assert.equal(busyRes.outcome, 'busy');
-  assert.equal(createdTemp, false);
+  assert.equal(calledProviderOnBusy, false);
+  assert.equal(calledTempConv, false);
 
-  // 2. Successful generation updates title and cleans up temp conversation
+  // 2. Successful generation via custom provider updates title with ZERO temp conversations
   let updatedTitle = '';
-  let deletedId = '';
   const okRes = await regenerateConversationTitle('c2', {
-    model: 'flash_lite',
+    model: 'prov_test::gemini-4-hydrogen',
     callService: async (m, body) => {
+      if (m === 'CreateConversation' || m === 'DeleteConversation') calledTempConv = true;
       if (m === 'GetConversation' && body.conversationId === 'c2') {
         return { state: { runState: 'RUN_STATE_IDLE' }, annotations: { title: 'Old English Title' } };
       }
-      if (m === 'CreateConversation') return { conversation: { id: 'temp-1' } };
-      if (m === 'GetConversation' && body.conversationId === 'temp-1') {
-        return { state: { runState: 'RUN_STATE_IDLE' } };
-      }
       if (m === 'UpdateConversation') { updatedTitle = body.annotations.title; return {}; }
-      if (m === 'DeleteConversation') { deletedId = body.conversationId; return {}; }
       return {};
     },
-    readTranscript: cid => cid === 'temp-1'
-      ? JSON.stringify({ type: 'PLANNER_RESPONSE', content: '“Antigravity 侧栏着色与标题优化”' })
-      : sampleJsonl,
-    sleep: async () => {}
+    readTranscript: () => sampleJsonl,
+    resolveProvider: async () => mockProvider,
+    completeFn: async () => ({ text: '“Antigravity 侧栏着色与标题优化”' })
   });
   assert.equal(okRes.ok, true);
   assert.equal(okRes.outcome, 'updated');
   assert.equal(updatedTitle, 'Antigravity 侧栏着色与标题优化');
-  assert.equal(deletedId, 'temp-1');
+  assert.equal(okRes.providerName, 'Test Gemini');
+  assert.equal(calledTempConv, false);
 
-  // 3. Interrupted temp conversation still deletes temp conversation cleanly
-  let deletedOnInterrupt = '';
-  const intRes = await regenerateConversationTitle('c3', {
-    callService: async (m, body) => {
-      if (m === 'GetConversation' && body.conversationId === 'c3') {
-        return { state: { runState: 'RUN_STATE_IDLE' }, annotations: { title: 'Old' } };
-      }
-      if (m === 'CreateConversation') return { conversation: { id: 'temp-2' } };
-      if (m === 'GetConversation' && body.conversationId === 'temp-2') {
-        return { state: { runState: 'RUN_STATE_CANCELLING' } };
-      }
-      if (m === 'DeleteConversation') { deletedOnInterrupt = body.conversationId; return {}; }
+  // 3. Unchanged title returns unchanged cleanly
+  const sameRes = await regenerateConversationTitle('c3', {
+    callService: async m => {
+      if (m === 'CreateConversation' || m === 'DeleteConversation') calledTempConv = true;
+      if (m === 'GetConversation') return { state: { runState: 'RUN_STATE_IDLE' }, annotations: { title: '侧栏着色优化' } };
       return {};
     },
     readTranscript: () => sampleJsonl,
-    sleep: async () => {}
+    resolveProvider: async () => mockProvider,
+    completeFn: async () => '侧栏着色优化'
   });
-  assert.equal(intRes.ok, false);
-  assert.equal(intRes.outcome, 'interrupted');
-  assert.equal(deletedOnInterrupt, 'temp-2');
+  assert.equal(sameRes.ok, true);
+  assert.equal(sameRes.outcome, 'unchanged');
 
   // 4. Changed source title during generation must NOT overwrite manual edit
   let overwrote = false;
   let getCount = 0;
   const changedRes = await regenerateConversationTitle('c4', {
     callService: async (m, body) => {
+      if (m === 'CreateConversation' || m === 'DeleteConversation') calledTempConv = true;
       if (m === 'GetConversation' && body.conversationId === 'c4') {
         getCount++;
         return { state: { runState: 'RUN_STATE_IDLE' }, annotations: { title: getCount === 1 ? '原标题' : '用户刚手动改的标题' } };
       }
-      if (m === 'CreateConversation') return { conversation: { id: 'temp-3' } };
-      if (m === 'GetConversation' && body.conversationId === 'temp-3') return { state: { runState: 'RUN_STATE_IDLE' } };
       if (m === 'UpdateConversation' && body.conversationId === 'c4') overwrote = true;
       return {};
     },
-    readTranscript: cid => cid === 'temp-3'
-      ? JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'AI 新标题' })
-      : sampleJsonl,
-    sleep: async () => {}
+    readTranscript: () => sampleJsonl,
+    resolveProvider: async () => mockProvider,
+    completeFn: async () => 'AI 新标题'
   });
   assert.equal(changedRes.ok, false);
   assert.equal(changedRes.outcome, 'changed');
   assert.equal(overwrote, false);
+
+  // 5. Missing/unconfigured custom provider returns clear unconfigured outcome
+  const unconfRes = await regenerateConversationTitle('c5', {
+    callService: async m => {
+      if (m === 'CreateConversation' || m === 'DeleteConversation') calledTempConv = true;
+      if (m === 'GetConversation') return { state: { runState: 'RUN_STATE_IDLE' }, annotations: { title: '原标题' } };
+      return {};
+    },
+    readTranscript: () => sampleJsonl,
+    resolveProvider: async () => ({ ok: false, outcome: 'unconfigured', message: '请先在 Powertools 中配置自定义 AI 供应商与模型' })
+  });
+  assert.equal(unconfRes.ok, false);
+  assert.equal(unconfRes.outcome, 'unconfigured');
+
+  // 6. Provider error redacts secret API key cleanly
+  const errRes = await regenerateConversationTitle('c6', {
+    callService: async m => {
+      if (m === 'CreateConversation' || m === 'DeleteConversation') calledTempConv = true;
+      if (m === 'GetConversation') return { state: { runState: 'RUN_STATE_IDLE' }, annotations: { title: '原标题' } };
+      return {};
+    },
+    readTranscript: () => sampleJsonl,
+    resolveProvider: async () => mockProvider,
+    completeFn: async () => { throw new Error('HTTP 401 bad key secret-test-key'); }
+  });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.outcome, 'failed');
+  assert.doesNotMatch(errRes.error, /secret-test-key/);
+  assert.equal(calledTempConv, false);
 });
 
 test('renderer bundle: generates valid JS syntax with all 9 active modules and no deprecated i18n overlay', () => {
@@ -231,8 +262,18 @@ test('renderer bundle: generates valid JS syntax with all 9 active modules and n
   assert.match(expr, /极速/);
   assert.match(expr, /queued-decorators/);
   assert.match(expr, /data-queued-action/);
+  assert.match(expr, /ptmod-agy-plus-quota-ring/);
+  assert.match(expr, /ptmod-agy-plus-quota-popover/);
+  assert.match(expr, /ptmod-agy-plus-link-menu/);
+  assert.match(expr, /findWebLinkAnchor/);
+  assert.match(expr, /detectActiveModelGroup/);
+  assert.match(expr, /Tighten redundant vertical whitespace/);
   assert.doesNotMatch(expr, /createNativeI18nOverlayModule/);
   assert.doesNotMatch(expr, /formatI18nTemplate/);
+  assert.doesNotMatch(expr, /installNotificationFilter/);
+  assert.doesNotMatch(expr, /hideTempTitleRows/);
+  assert.doesNotMatch(expr, /\[agy\+\+ temp title\]/);
+  assert.doesNotMatch(expr, /__agy_plus_probe__/);
   assert.doesNotMatch(expr, /Your plan's baseline quota will refresh on/);
   assert.doesNotMatch(expr, /粘贴（纯文本）/);
 });
