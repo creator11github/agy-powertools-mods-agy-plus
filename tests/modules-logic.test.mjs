@@ -7,7 +7,9 @@ import test from 'node:test';
 import { htmlToMarkdown } from '../lib/html-to-markdown.mjs';
 import { translateMarketplaceBatch } from '../lib/marketplace-translator.mjs';
 import { positionFixedOverlay } from '../lib/modules/dom-utils.js';
+import { createContextMenuModule } from '../lib/modules/context-menu.js';
 import { createMarketplaceTranslateModule } from '../lib/modules/marketplace-translate.js';
+import { createPasteModeModule } from '../lib/modules/paste-mode.js';
 import { createQuickPolishModule } from '../lib/modules/quick-polish.js';
 import { createSidebarColoringModule } from '../lib/modules/sidebar-coloring.js';
 import { createSidebarQuotaModule } from '../lib/modules/sidebar-quota.js';
@@ -314,11 +316,12 @@ test('sidebar-coloring: disabling projectColoringEnabled stops mutation scheduli
     }
   };
 
+  let lastCss = '';
   try {
     const mod = createSidebarColoringModule({
       AGY_PANEL_ATTR: 'data-agy-ext-root',
       AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
-      ensureStyleTag() {},
+      ensureStyleTag(_id, css) { if (css) lastCss = css; },
       getSettings: () => settings,
       getConversationMap: () => ({}),
       subscribeMutations: cb => {
@@ -327,6 +330,13 @@ test('sidebar-coloring: disabling projectColoringEnabled stops mutation scheduli
       }
     });
     mod.mount();
+    assert.ok(lastCss.includes('--ptmod-row-bg: var(--ptmod-project-bg) !important;'));
+    assert.ok(lastCss.includes('--row-bg: var(--ptmod-row-bg) !important;'));
+    assert.ok(lastCss.includes('background: linear-gradient(var(--ptmod-row-bg), var(--ptmod-row-bg)) !important;'));
+    assert.ok(lastCss.includes('[data-ptmod-group-pos="mid"] .agy-sidebar-row[data-testid="conversation-row-sidebar"]:hover'));
+    assert.ok(lastCss.includes('[data-ptmod-group-pos="bottom"] .agy-sidebar-row[data-testid="conversation-row-sidebar"][data-selected="true"]'));
+    assert.ok(lastCss.includes('[data-ptmod-conv-colored="1"]'));
+    assert.ok(lastCss.includes('border-radius: 0 7px 7px 0 !important;'));
 
     // Disable projectColoringEnabled while master enabled stays true
     settings = normalizeSettings({ ...DEFAULT_SETTINGS, betterUi: { projectColoringEnabled: false } });
@@ -345,7 +355,7 @@ test('sidebar-coloring: disabling projectColoringEnabled stops mutation scheduli
   }
 });
 
-test('title-regenerator: filters unrelated/self mutations within right-click window and schedules rAF only for menus', () => {
+test('title-regenerator: captures cid on right-click pointerdown and injects synchronously in mutation microtask', () => {
   const origDoc = globalThis.document;
   const origRaf = globalThis.requestAnimationFrame;
   const origCancelRaf = globalThis.cancelAnimationFrame;
@@ -358,6 +368,26 @@ test('title-regenerator: filters unrelated/self mutations within right-click win
   let removedStyle = false;
   let settings = normalizeSettings({ ...DEFAULT_SETTINGS, betterUi: { titleRegeneratorEnabled: false } });
 
+  function makeEl(tag, attrs = {}) {
+    const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+    const el = {
+      nodeType: 1,
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      textContent: '',
+      className: '',
+      getAttribute: k => (attrMap.has(k) ? attrMap.get(k) : null),
+      setAttribute: (k, v) => attrMap.set(k, String(v)),
+      appendChild: child => { el.children.push(child); return child; },
+      addEventListener() {},
+      matches: () => false,
+      closest: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => []
+    };
+    return el;
+  }
+
   globalThis.requestAnimationFrame = cb => {
     const id = nextRafId++;
     rafQueue.set(id, cb);
@@ -366,6 +396,8 @@ test('title-regenerator: filters unrelated/self mutations within right-click win
   globalThis.cancelAnimationFrame = id => { rafQueue.delete(id); };
   globalThis.document = {
     addEventListener(type, fn) { listeners.set(type, fn); },
+    createElement: tag => makeEl(tag),
+    createElementNS: (_ns, tag) => makeEl(tag),
     getElementById: id => (id === 'ptmod-agy-plus-title-regen-style' ? { remove() { removedStyle = true; styleInjected = false; } } : null),
     querySelectorAll: () => []
   };
@@ -391,22 +423,22 @@ test('title-regenerator: filters unrelated/self mutations within right-click win
     mod.onSettingsChange(settings);
     assert.equal(styleInjected, true);
 
-    // Simulate right-click on a sidebar conversation row
+    // Simulate right-click pointerdown (button: 2) on a sidebar conversation row BEFORE contextmenu
     const convRow = {
       getAttribute: k => (k === 'data-cascade-id' ? 'conv-123' : null),
       closest: sel => (sel.includes('conversation-row-sidebar') ? convRow : null)
     };
-    listeners.get('contextmenu')({ target: convRow });
+    listeners.get('pointerdown')({ button: 2, target: convRow });
 
-    // Unrelated DOM addition inside the 1200ms window must NOT schedule rAF
+    // Unrelated DOM addition inside the 1200ms window must NOT schedule rAF or inject
     mutationCb([{
       type: 'childList',
       target: { nodeType: 1, closest: () => null },
-      addedNodes: [{ nodeType: 1, matches: () => false, closest: () => null, querySelector: () => null }]
+      addedNodes: [{ nodeType: 1, matches: () => false, closest: () => null, querySelectorAll: () => [] }]
     }]);
     assert.equal(rafQueue.size, 0);
 
-    // Self-injected extension node inside a menu must NOT schedule rAF
+    // Self-injected extension node inside a menu must NOT trigger injection
     mutationCb([{
       type: 'childList',
       target: { nodeType: 1, closest: sel => sel.includes('[role="menu"]') },
@@ -414,12 +446,12 @@ test('title-regenerator: filters unrelated/self mutations within right-click win
         nodeType: 1,
         matches: sel => sel.includes('data-agy-ext-root'),
         closest: () => null,
-        querySelector: () => null
+        querySelectorAll: () => []
       }]
     }]);
     assert.equal(rafQueue.size, 0);
 
-    // Detached child added under our own panel inside a menu must NOT schedule rAF
+    // Detached child added under our own panel inside a menu must NOT trigger injection
     mutationCb([{
       type: 'childList',
       target: { nodeType: 1, closest: sel => sel.includes('data-agy-ext-root') || sel.includes('[role="menu"]') },
@@ -427,30 +459,54 @@ test('title-regenerator: filters unrelated/self mutations within right-click win
         nodeType: 1,
         matches: () => false,
         closest: () => null,
-        querySelector: () => null
+        querySelectorAll: () => []
       }]
     }]);
     assert.equal(rafQueue.size, 0);
 
-    // Relevant context menu node addition MUST schedule rAF
+    // Adding a conversation [role="menu"] with Rename item injects SYNCHRONOUSLY (no rAF needed)
+    const inserted = [];
+    const renameItem = {
+      getAttribute: k => (k === 'role' ? 'menuitem' : k === 'data-testid' ? 'conversation-rename-menu-item' : null),
+      textContent: '重命名',
+      insertAdjacentElement(pos, el) {
+        if (pos === 'afterend') inserted.push(el);
+      }
+    };
+    const menuEl = {
+      nodeType: 1,
+      children: [renameItem],
+      matches: sel => sel.includes('[role="menu"]'),
+      closest: () => null,
+      querySelector: sel => {
+        if (sel.includes('title-regen-item')) return inserted[0] || null;
+        if (sel.includes('conversation-rename-menu-item')) return renameItem;
+        return null;
+      },
+      querySelectorAll: () => []
+    };
+
     mutationCb([{
       type: 'childList',
       target: { nodeType: 1, closest: () => null },
-      addedNodes: [{
-        nodeType: 1,
-        matches: sel => sel.includes('[role="menu"]'),
-        closest: () => null,
-        querySelector: () => null
-      }]
+      addedNodes: [menuEl]
     }]);
-    assert.equal(rafQueue.size, 1);
+    assert.equal(rafQueue.size, 0);
+    assert.equal(inserted.length, 1);
+    assert.equal(inserted[0].getAttribute('data-ptmod-panel'), 'title-regen-item');
 
-    // Disabling cancels pending rAF and removes style tag
+    // Repeating mutation on the same menu is idempotent (no duplicate item)
+    mutationCb([{
+      type: 'childList',
+      target: { nodeType: 1, closest: () => null },
+      addedNodes: [menuEl]
+    }]);
+    assert.equal(inserted.length, 1);
+
+    // Disabling removes style tag
     settings = normalizeSettings({ ...DEFAULT_SETTINGS, betterUi: { titleRegeneratorEnabled: false } });
     mod.onSettingsChange(settings);
-    assert.equal(rafQueue.size, 0);
     assert.equal(removedStyle, true);
-
   } finally {
     mod?.dispose();
     globalThis.document = origDoc;
@@ -936,5 +992,425 @@ test('install.mjs: replaces array-valued plugin entry with clean object in non-d
     assert.equal(existsSync(join(tmpHome, '.gemini', 'config', 'plugins', 'agy-powertools-mods-agy-plus', 'plugin.json')), true);
   } finally {
     rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('context-menu: restricts web link menu to explicit external http(s) links and suppresses bare copy on non-menu elements', () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origLoc = globalThis.location;
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const docListeners = new Map();
+  const bodyChildren = [];
+  const styleTags = new Map();
+  const panels = [];
+
+  function matchesSimple(el, part) {
+    if (!el || el.nodeType !== 1) return false;
+    let rest = part.trim();
+    const attrRe = /\[([^\]=^$*]+)(?:(\^=|\*=|=)"([^"]*)")?\]/g;
+    let m;
+    while ((m = attrRe.exec(rest))) {
+      const [, name, op, val] = m;
+      const actual = el.getAttribute(name);
+      if (!op) {
+        if (actual === null || actual === undefined) return false;
+      } else if (op === '=') {
+        if (actual !== val) return false;
+      } else if (op === '^=') {
+        if (typeof actual !== 'string' || !actual.startsWith(val)) return false;
+      } else if (op === '*=') {
+        if (typeof actual !== 'string' || !actual.includes(val)) return false;
+      }
+    }
+    rest = rest.replace(attrRe, '');
+    const classes = [...rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(x => x[1]);
+    rest = rest.replace(/\.[a-zA-Z0-9_-]+/g, '').trim();
+    if (rest && el.tagName.toLowerCase() !== rest.toLowerCase()) return false;
+    if (classes.length) {
+      const elClasses = String(el.className || '').split(/\s+/).filter(Boolean);
+      if (!classes.every(c => elClasses.includes(c))) return false;
+    }
+    return true;
+  }
+
+  function matchesComplex(el, sel) {
+    const parts = sel.trim().split(/\s+/);
+    let cur = el;
+    if (!matchesSimple(cur, parts[parts.length - 1])) return false;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      cur = cur.parentElement;
+      while (cur && !matchesSimple(cur, parts[i])) cur = cur.parentElement;
+      if (!cur) return false;
+    }
+    return true;
+  }
+
+  function makeEl(tag, attrs = {}, parent = null) {
+    const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+    const el = {
+      nodeType: 1,
+      tagName: String(tag).toUpperCase(),
+      parentElement: parent,
+      children: [],
+      style: {},
+      isConnected: true,
+      textContent: '',
+      get className() { return attrMap.get('class') || ''; },
+      set className(v) { attrMap.set('class', String(v || '')); },
+      get href() {
+        const raw = attrMap.get('href') || '';
+        if (!raw) return '';
+        try { return new URL(raw, globalThis.location.href).href; } catch { return raw; }
+      },
+      getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
+      setAttribute(k, v) { attrMap.set(k, String(v)); },
+      removeAttribute(k) { attrMap.delete(k); },
+      addEventListener() {},
+      appendChild(child) {
+        child.parentElement = el;
+        el.children.push(child);
+        if (el === fakeBody) {
+          bodyChildren.push(child);
+          if (child.getAttribute?.('data-ptmod-panel')) panels.push(child);
+        }
+        return child;
+      },
+      remove() {
+        const idx = bodyChildren.indexOf(el);
+        if (idx >= 0) bodyChildren.splice(idx, 1);
+        const pIdx = panels.indexOf(el);
+        if (pIdx >= 0) panels.splice(pIdx, 1);
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { left: 10, top: 10, right: 200, bottom: 80, width: 190, height: 70 }; },
+      closest(selector) {
+        const list = String(selector).split(',').map(s => s.trim()).filter(Boolean);
+        let cur = el;
+        while (cur) {
+          for (const item of list) {
+            if (matchesComplex(cur, item)) return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+    };
+    if (parent) parent.children.push(el);
+    return el;
+  }
+
+  const fakeBody = makeEl('body');
+  globalThis.location = { href: 'http://127.0.0.1:8562/c/active', origin: 'http://127.0.0.1:8562' };
+  Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Win32' }, configurable: true, writable: true });
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener() {},
+    removeEventListener() {},
+    getSelection: () => ({ isCollapsed: true, rangeCount: 0, toString: () => '' })
+  };
+  globalThis.document = {
+    body: fakeBody,
+    addEventListener(type, fn) { docListeners.set(type, fn); },
+    removeEventListener(type) { docListeners.delete(type); },
+    createElement: tag => makeEl(tag),
+    createElementNS: (_ns, tag) => makeEl(tag),
+    getElementById: id => styleTags.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+
+  let settings = normalizeSettings({ ...DEFAULT_SETTINGS, enabled: true, codexEditExperienceEnabled: true });
+  const mod = createContextMenuModule({
+    AGY_PANEL_ATTR: 'data-agy-ext-root',
+    AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
+    AGY_COMPOSER_DIRECT: '[data-testid="composer"]',
+    AGY_COMPOSER_EXCLUDED: '[data-testid="excluded"]',
+    ensureStyleTag(id) { styleTags.set(id, { remove() { styleTags.delete(id); } }); },
+    positionFixedOverlay(el, pt) {
+      el.style.left = `${pt.x}px`;
+      el.style.top = `${pt.y}px`;
+      return { left: pt.x, top: pt.y };
+    },
+    getSettings: () => settings
+  });
+
+  function dispatchCtx(target, { defaultPrevented = false } = {}) {
+    panels.slice().forEach(p => p.remove());
+    let prevented = defaultPrevented;
+    let stopped = false;
+    docListeners.get('contextmenu')({
+      target,
+      clientX: 100,
+      clientY: 100,
+      shiftKey: false,
+      altKey: false,
+      get defaultPrevented() { return prevented; },
+      preventDefault() { prevented = true; },
+      stopImmediatePropagation() { stopped = true; }
+    });
+    return {
+      prevented,
+      stopped,
+      panel: panels[0]?.getAttribute('data-ptmod-panel') || null
+    };
+  }
+
+  try {
+    mod.mount();
+
+    const main = makeEl('main', {}, fakeBody);
+    const agentResp = makeEl('div', { 'data-testid': 'agent-response' }, main);
+    const sidebar = makeEl('div', { class: 'bg-sidebar' }, fakeBody);
+    const sidebarList = makeEl('div', { 'data-testid': 'conversation-list-sidebar' }, sidebar);
+    const sidebarNav = makeEl('div', { 'data-testid': 'sidebar-navigation-items' }, sidebar);
+    const convRow = makeEl('div', { 'data-testid': 'conversation-row-sidebar' }, sidebarList);
+    const projectContainer = makeEl('div', { 'data-testid': 'project-header-container' }, sidebarList);
+    const projectHeader = makeEl('button', { 'data-testid': 'project-header' }, projectContainer);
+    const nav = makeEl('nav', {}, main);
+    const ptRoot = makeEl('div', { 'data-agy-powertools-root': '1' }, fakeBody);
+
+    // 1. Explicit external http(s) links open unified web link menu
+    assert.equal(dispatchCtx(makeEl('a', { href: 'https://github.com/example/repo' }, agentResp)).panel, 'link-context-menu');
+    assert.equal(dispatchCtx(makeEl('a', { href: 'http://example.com/docs' }, agentResp)).panel, 'link-context-menu');
+
+    // 2. Relative SPA links, same-origin, .invalid, non-http schemes, and sidebar external links NEVER open web link menu
+    const nonWebLinks = [
+      makeEl('a', { href: '/customizations' }, sidebarNav),
+      makeEl('a', { href: '/?project=1' }, sidebarList),
+      makeEl('a', { href: '#section' }, agentResp),
+      makeEl('a', { href: 'http://127.0.0.1:8562/c/other' }, agentResp),
+      makeEl('a', { href: 'https://agy-loading.invalid/close' }, agentResp),
+      makeEl('a', { href: 'customization://gdrive' }, agentResp),
+      makeEl('a', { href: 'conversation://abc' }, agentResp),
+      makeEl('a', { href: 'https://github.com/in-sidebar' }, sidebar),
+      makeEl('a', { href: 'https://github.com/in-list' }, sidebarList)
+    ];
+    for (const el of nonWebLinks) {
+      const res = dispatchCtx(el);
+      assert.equal(res.panel, null, `Unexpected panel for ${el.getAttribute('href')}`);
+      assert.equal(res.prevented, true, `Should suppress bare copy for ${el.getAttribute('href')}`);
+    }
+
+    // 3. Elements without dedicated menus suppress Antigravity's disabled "Copy" popup
+    const suppressTargets = [
+      makeEl('div', { 'data-testid': 'changed-files-card' }, main),
+      makeEl('button', { 'data-testid': 'artifact-row' }, main),
+      makeEl('button', { class: 'inline-pill' }, agentResp),
+      makeEl('span', { 'data-uri': 'conversation://123' }, agentResp),
+      makeEl('a', { href: '/c/nav-item' }, nav),
+      makeEl('div', {}, ptRoot),
+      makeEl('img', { src: 'https://example.com/avatar.png' }, main)
+    ];
+    for (const el of suppressTargets) {
+      const res = dispatchCtx(el);
+      assert.equal(res.prevented, true, `Should suppress bare copy for <${el.tagName}>`);
+      assert.equal(res.panel, null, `Should not open custom menu for <${el.tagName}>`);
+    }
+
+    // 4. Dedicated-menu targets are preserved (not prevented, not hijacked)
+    const preservedTargets = [
+      makeEl('button', { class: 'inline-pill', 'data-uri': 'file:///c:/a.js' }, agentResp),
+      makeEl('a', { href: '/c/123' }, convRow),
+      projectHeader,
+      makeEl('div', { role: 'treeitem' }, main),
+      makeEl('img', { src: 'https://example.com/chat.png' }, agentResp)
+    ];
+    for (const el of preservedTargets) {
+      const res = dispatchCtx(el);
+      assert.equal(res.prevented, false, `Should preserve native menu for <${el.tagName}>`);
+      assert.equal(res.stopped, false, `Should not stop propagation for <${el.tagName}>`);
+      assert.equal(res.panel, null, `Should not open web link menu for <${el.tagName}>`);
+    }
+
+    // 5. Already defaultPrevented event is ignored
+    const already = dispatchCtx(makeEl('a', { href: 'https://github.com/example/repo' }, agentResp), { defaultPrevented: true });
+    assert.equal(already.stopped, false);
+    assert.equal(already.panel, null);
+  } finally {
+    mod.dispose();
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.location = origLoc;
+    if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+  }
+});
+
+test('title-generator: requests >=2048 maxTokens with low reasoning on Gemini and retries on empty reply or unsupported effort', async () => {
+  const sampleJsonl = [
+    JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\n测试思考模型空回复兜底\n</USER_REQUEST>' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', content: '已确认原因并修复。' })
+  ].join('\n');
+
+  // Case 1: empty reply triggers retry with 4096 and no reasoningEffort
+  const calls = [];
+  let updatedTitle = '';
+  const res = await regenerateConversationTitle('c-thinking', {
+    callService: async (method, body) => {
+      if (method === 'GetConversation') {
+        return { state: { runState: 'RUN_STATE_IDLE' }, annotations: { title: '旧标题' } };
+      }
+      if (method === 'UpdateConversation') {
+        updatedTitle = body.annotations?.title || '';
+      }
+      return {};
+    },
+    readTranscript: () => sampleJsonl,
+    resolveProvider: async () => ({
+      ok: true,
+      providerId: 'prov_gem',
+      providerName: 'Default Gemini API Key',
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'secret-test-key',
+      model: 'gemini-4-hydrogen',
+      runtime: {
+        aiProvider: {
+          lightweightReasoningEffort: () => undefined,
+          aiAssistRequestOptions: (cfg, opts) => ({
+            reasoningEffort: cfg.reasoningEffort,
+            temperature: opts.temperature,
+            maxTokens: Math.max(opts.maxTokens, 2048)
+          }),
+          completeText: async params => {
+            calls.push(params);
+            if (calls.length === 1) return { text: '', finishReason: 'MAX_TOKENS' };
+            return { text: '修复思考模型空标题回复', finishReason: 'STOP' };
+          }
+        }
+      }
+    })
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.outcome, 'updated');
+  assert.equal(updatedTitle, '修复思考模型空标题回复');
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].maxTokens >= 2048, `Expected first maxTokens >= 2048, got ${calls[0].maxTokens}`);
+  assert.equal(calls[0].reasoningEffort, 'low');
+  assert.equal(calls[1].maxTokens, 4096);
+  assert.equal(calls[1].reasoningEffort, undefined);
+
+  // Case 2: HTTP 400 unsupported thinking level falls back cleanly to attempt 2
+  const fallbackCalls = [];
+  let fallbackTitle = '';
+  const res2 = await regenerateConversationTitle('c-thinking-400', {
+    callService: async (method, body) => {
+      if (method === 'GetConversation') {
+        return { state: { runState: 'RUN_STATE_IDLE' }, annotations: { title: '旧标题' } };
+      }
+      if (method === 'UpdateConversation') {
+        fallbackTitle = body.annotations?.title || '';
+      }
+      return {};
+    },
+    readTranscript: () => sampleJsonl,
+    resolveProvider: async () => ({
+      ok: true,
+      providerId: 'prov_gem',
+      providerName: 'Default Gemini API Key',
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'secret-test-key',
+      model: 'gemini-4-hydrogen',
+      runtime: {
+        aiProvider: {
+          lightweightReasoningEffort: () => undefined,
+          aiAssistRequestOptions: (cfg, opts) => ({
+            reasoningEffort: cfg.reasoningEffort,
+            temperature: opts.temperature,
+            maxTokens: Math.max(opts.maxTokens, 2048)
+          }),
+          completeText: async params => {
+            fallbackCalls.push(params);
+            if (fallbackCalls.length === 1) {
+              const err = new Error('HTTP 400: Thinking level LOW is not supported for this model.');
+              err.status = 400;
+              throw err;
+            }
+            return { text: '降级重试后成功生成标题', finishReason: 'STOP' };
+          }
+        }
+      }
+    })
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.outcome, 'updated');
+  assert.equal(fallbackTitle, '降级重试后成功生成标题');
+  assert.equal(fallbackCalls.length, 2);
+  assert.equal(fallbackCalls[1].maxTokens, 4096);
+  assert.equal(fallbackCalls[1].reasoningEffort, undefined);
+});
+
+test('paste-mode: yields >=2000-char rich HTML pastes to Powertools pasteCollapse while flattening shorter ones', () => {
+  const origDoc = globalThis.document;
+  const docListeners = new Map();
+  globalThis.document = {
+    addEventListener(type, fn) { docListeners.set(type, fn); },
+    execCommand: () => true
+  };
+
+  const editable = {
+    nodeType: 1,
+    textContent: '',
+    focus() {},
+    closest(sel) {
+      if (sel === '[contenteditable="true"]') return editable;
+      if (sel === '[data-testid="composer"]') return editable;
+      return null;
+    }
+  };
+  const ctx = {
+    AGY_COMPOSER_DIRECT: '[data-testid="composer"]',
+    AGY_COMPOSER_EXCLUDED: '[data-testid="excluded"]',
+    getSettings: () => normalizeSettings({ ...DEFAULT_SETTINGS, enabled: true, codexEditExperienceEnabled: true }),
+    hasRichMarkdownStructure: () => false,
+    htmlToMarkdown: () => ''
+  };
+  const mod = createPasteModeModule(ctx);
+
+  const firePaste = (plain, html) => {
+    let prevented = false;
+    let stopped = false;
+    docListeners.get('paste')({
+      target: editable,
+      defaultPrevented: false,
+      clipboardData: {
+        files: [],
+        items: [],
+        getData: t => (t === 'text/plain' ? plain : (t === 'text/html' ? html : ''))
+      },
+      preventDefault() { prevented = true; },
+      stopImmediatePropagation() { stopped = true; }
+    });
+    return { prevented, stopped };
+  };
+
+  try {
+    mod.mount();
+    const short = firePaste('a'.repeat(1999), '<p>hello</p>');
+    assert.equal(short.prevented, true);
+    assert.equal(short.stopped, true);
+
+    const exact = firePaste('a'.repeat(2000), '<p>hello</p>');
+    assert.equal(exact.prevented, false);
+    assert.equal(exact.stopped, false);
+
+    const medium = firePaste('a'.repeat(5000), '<p>hello</p>');
+    assert.equal(medium.prevented, false);
+    assert.equal(medium.stopped, false);
+  } finally {
+    mod.dispose();
+    globalThis.document = origDoc;
   }
 });

@@ -648,13 +648,14 @@ async function startSidecar() {
   }
   let lastSettingsHash = createHash('sha256').update(JSON.stringify(currentSettings)).digest('hex').slice(0, 12);
   let lastQuotaStamp = fileStamp(PT_QUOTA_PATH);
-  let lastProvidersStamp = fileStamp(PT_AI_PROVIDERS_PATH);
+  let lastProvidersStamp = '';
   let currentQuota = readLatestQuotaSnapshot();
   let currentConvMap = {};
   let lastConvMapHash = '';
   let lastConvSyncAt = 0;
   let convSyncInFlight = false;
-  let availableModels = await listPowertoolsProviderModels({ ptDataDir: PT_DATA_DIR });
+  let availableModels = [];
+  let modelsLoadInFlight = false;
   let syncingTargets = false;
   let pollTimer = 0;
   let fastBootUntil = Date.now() + 20000;
@@ -677,6 +678,29 @@ async function startSidecar() {
     for (const entry of clients.values()) {
       void entry.client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
     }
+  }
+
+  async function broadcastModels(next) {
+    const expr = `globalThis.__agyPlus?.applyAvailableModels?.(${JSON.stringify(next)});`;
+    for (const entry of clients.values()) {
+      void entry.client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
+    }
+  }
+
+  function syncModelsBackground(stamp) {
+    if (shuttingDown || modelsLoadInFlight) return;
+    modelsLoadInFlight = true;
+    void listPowertoolsProviderModels({ ptDataDir: PT_DATA_DIR })
+      .then(models => {
+        if (shuttingDown) return;
+        lastProvidersStamp = stamp;
+        availableModels = models;
+        void broadcastModels(models);
+      })
+      .catch(() => {})
+      .finally(() => {
+        modelsLoadInFlight = false;
+      });
   }
 
   const server = createSidecarApiServer({
@@ -769,15 +793,13 @@ async function startSidecar() {
     }
 
     const nextProvidersStamp = fileStamp(PT_AI_PROVIDERS_PATH);
-    let modelsChanged = false;
     if (nextProvidersStamp !== lastProvidersStamp) {
-      lastProvidersStamp = nextProvidersStamp;
-      availableModels = await listPowertoolsProviderModels({ ptDataDir: PT_DATA_DIR });
-      modelsChanged = true;
+      syncModelsBackground(nextProvidersStamp);
     }
 
     const now = Date.now();
-    if (now - lastConvSyncAt >= 12000) {
+    const convRetryMs = (Object.keys(currentConvMap).length === 0 && now < fastBootUntil) ? 1000 : 12000;
+    if (now - lastConvSyncAt >= convRetryMs) {
       lastConvSyncAt = now;
       syncConversationMapBackground();
     }
@@ -844,11 +866,6 @@ async function startSidecar() {
                 expression: `globalThis.__agyPlus?.applyQuotaSnapshot?.(${JSON.stringify(currentQuota)});`
               });
             }
-            if (modelsChanged) {
-              await entry.client.send('Runtime.evaluate', {
-                expression: `globalThis.__agyPlus?.applyAvailableModels?.(${JSON.stringify(availableModels)});`
-              });
-            }
           }
         } catch {
           entry.client.close();
@@ -910,6 +927,9 @@ async function startSidecar() {
   process.on('SIGINT', () => { void shutdown(); });
   process.on('SIGTERM', () => { void shutdown(); });
 
+  lastConvSyncAt = Date.now();
+  syncConversationMapBackground();
+  syncModelsBackground(fileStamp(PT_AI_PROVIDERS_PATH));
   await syncTargets();
   scheduleNextPoll();
 }
