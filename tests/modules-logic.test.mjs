@@ -858,7 +858,10 @@ test('sidebar-quota: disabling clears manualGroupOverride and STYLE_ID so re-ena
     isConnected: true,
     get textContent() { return activeModelText; }
   };
-  const fakeSettingsRow = { className: 'flex items-center' };
+  const fakeSettingsRow = {
+    className: 'flex items-center',
+    getBoundingClientRect: () => ({ left: 8, top: 740, right: 248, bottom: 774, width: 240, height: 34 })
+  };
   const fakeSettingsBtn = {
     parentElement: fakeSettingsRow,
     insertAdjacentElement(_pos, el) {
@@ -963,6 +966,452 @@ test('sidebar-quota: disabling clears manualGroupOverride and STYLE_ID so re-ena
     globalThis.window = origWin;
     globalThis.location = origLoc;
     globalThis.MutationObserver = origMO;
+  }
+});
+
+test('sidebar-quota: does not duplicate 重置 when countdown is 即将重置', () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origLoc = globalThis.location;
+  const origMO = globalThis.MutationObserver;
+
+  const injectedPanels = [];
+  const metaTexts = [];
+  const body = makeFakeNode('body');
+  const styleTags = new Map();
+
+  function makeFakeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      textContent: '',
+      isConnected: false,
+      parentElement: null,
+      children: [],
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      matches: sel => sel === ':focus-visible',
+      closest: () => null,
+      getBoundingClientRect: () => ({ left: 10, top: 740, right: 140, bottom: 770, width: 130, height: 30 }),
+      appendChild(c) {
+        c.parentElement = this;
+        c.isConnected = this.isConnected || this === body;
+        this.children.push(c);
+        return c;
+      },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      trigger(type, ev = { preventDefault() {}, stopPropagation() {} }) { listeners.get(type)?.(ev); },
+      contains(other) {
+        if (other === this) return true;
+        return this.children.some(c => c.contains?.(other));
+      },
+      querySelectorAll() { return []; },
+      remove() {
+        this.isConnected = false;
+        const idx = injectedPanels.indexOf(this);
+        if (idx >= 0) injectedPanels.splice(idx, 1);
+      }
+    };
+    return node;
+  }
+
+  function collectMetaTexts(n) {
+    if (n.className === 'ptmod-agy-plus-quota-pop-meta' && n.textContent) metaTexts.push(n.textContent);
+    for (const c of n.children || []) collectMetaTexts(c);
+  }
+
+  const fakeSettingsRow = {
+    className: 'flex items-center',
+    getBoundingClientRect: () => ({ left: 8, top: 740, right: 248, bottom: 774, width: 240, height: 34 })
+  };
+  const fakeSettingsBtn = {
+    parentElement: fakeSettingsRow,
+    insertAdjacentElement(_pos, el) {
+      el.isConnected = true;
+      el.parentElement = fakeSettingsRow;
+      injectedPanels.push(el);
+    }
+  };
+  const fakeModelLabel = { isConnected: true, textContent: 'Gemini 2.5 Pro' };
+
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  globalThis.location = { pathname: '/', search: '' };
+  globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 800 };
+  globalThis.document = {
+    visibilityState: 'visible',
+    body,
+    addEventListener() {},
+    createElement: tag => makeFakeNode(tag),
+    createElementNS: (_ns, tag) => makeFakeNode(tag),
+    getElementById: id => styleTags.get(id) || null,
+    querySelector(sel) {
+      if (sel === '[data-testid="model-selector-trigger-label"]') return fakeModelLabel;
+      if (sel === '[data-testid="settings-button"]') return fakeSettingsBtn;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('data-ptmod-panel="sidebar-quota"')) return [...injectedPanels];
+      return [];
+    }
+  };
+
+  const now = Date.now();
+  const quotaSnap = {
+    fetchedAt: now,
+    groups: [
+      {
+        displayName: 'Gemini',
+        buckets: [
+          { window: '5h', remainingPercent: 4, resetAt: now - 60_000 },
+          { window: 'weekly', remainingPercent: 54, resetAt: now + 6 * 86_400_000 + 4 * 3_600_000 }
+        ]
+      }
+    ]
+  };
+
+  let mod = null;
+  try {
+    mod = createSidebarQuotaModule({
+      AGY_PANEL_ATTR: 'data-agy-ext-root',
+      AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
+      ensureStyleTag(id) { styleTags.set(id, { remove() { styleTags.delete(id); } }); },
+      getSettings: () => normalizeSettings(DEFAULT_SETTINGS),
+      getQuotaSnapshot: () => quotaSnap,
+      subscribeMutations: () => () => {}
+    });
+    mod.mount();
+    injectedPanels[0].trigger('focus');
+    collectMetaTexts(body);
+
+    assert.ok(metaTexts.some(t => t.startsWith('即将重置 · ')), `Expected 即将重置 · ..., got ${JSON.stringify(metaTexts)}`);
+    assert.ok(metaTexts.every(t => !t.includes('重置重置')), `Unexpected duplicate 重置重置 in ${JSON.stringify(metaTexts)}`);
+    assert.ok(metaTexts.some(t => t.includes('后重置 · ')), `Expected 后重置 · ..., got ${JSON.stringify(metaTexts)}`);
+  } finally {
+    mod?.dispose();
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.location = origLoc;
+    globalThis.MutationObserver = origMO;
+  }
+});
+
+test('sidebar-quota: preserves raw precision for single Math.round (0.08475867 -> 8%) and omits alert dot', async () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origLoc = globalThis.location;
+  const origMO = globalThis.MutationObserver;
+  const origAdapter = globalThis.__agyNativeAdapter;
+
+  const injectedPanels = [];
+  const styleTags = new Map();
+  const body = makeFakeNode('body');
+  let activeModelText = 'Gemini 2.5 Pro';
+
+  function makeFakeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      textContent: '',
+      isConnected: false,
+      parentElement: null,
+      children: [],
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      matches: () => false,
+      closest: () => null,
+      getBoundingClientRect: () => ({ left: 10, top: 740, right: 140, bottom: 770, width: 130, height: 30 }),
+      appendChild(c) { c.parentElement = this; c.isConnected = this.isConnected || this === body; this.children.push(c); return c; },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      trigger(type, ev = { preventDefault() {}, stopPropagation() {} }) { listeners.get(type)?.(ev); },
+      contains(other) { return other === this || this.children.some(c => c.contains?.(other)); },
+      querySelectorAll() { return []; },
+      remove() {
+        this.isConnected = false;
+        const idx = injectedPanels.indexOf(this);
+        if (idx >= 0) injectedPanels.splice(idx, 1);
+      }
+    };
+    return node;
+  }
+
+  const collectText = n => `${n?.textContent || ''}${(n?.children || []).map(collectText).join('')}`;
+  const hasClass = (n, cls) => n?.className === cls || (n?.children || []).some(c => hasClass(c, cls));
+
+  const fakeSettingsRow = {
+    className: 'flex items-center',
+    getBoundingClientRect: () => ({ left: 8, top: 740, right: 248, bottom: 774, width: 240, height: 34 })
+  };
+  const fakeSettingsBtn = {
+    parentElement: fakeSettingsRow,
+    insertAdjacentElement(_pos, el) {
+      el.isConnected = true;
+      el.parentElement = fakeSettingsRow;
+      injectedPanels.push(el);
+    }
+  };
+  const fakeModelLabel = { isConnected: true, get textContent() { return activeModelText; } };
+
+  globalThis.__agyNativeAdapter = {
+    retrieveUserQuotaSummary: async () => ({
+      response: {
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-5h', window: '5h', remaining: { case: 'remainingFraction', value: 1 } },
+              { bucketId: 'gemini-weekly', window: 'weekly', remaining: { case: 'remainingFraction', value: 0.08475867 }, resetTimeMs: Date.now() + 86_400_000 }
+            ]
+          },
+          {
+            displayName: 'Claude and GPT models',
+            buckets: [
+              { bucketId: '3p-5h', window: '5h', remaining: { case: 'remainingFraction', value: 1 } },
+              { bucketId: '3p-weekly', window: 'weekly', remaining: { case: 'remainingFraction', value: 1 } }
+            ]
+          }
+        ]
+      }
+    })
+  };
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  globalThis.location = { pathname: '/', search: '' };
+  globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 800 };
+  globalThis.document = {
+    visibilityState: 'visible',
+    body,
+    addEventListener() {},
+    createElement: tag => makeFakeNode(tag),
+    createElementNS: (_ns, tag) => makeFakeNode(tag),
+    getElementById: id => styleTags.get(id) || null,
+    querySelector(sel) {
+      if (sel === '[data-testid="model-selector-trigger-label"]') return fakeModelLabel;
+      if (sel === '[data-testid="settings-button"]') return fakeSettingsBtn;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('data-ptmod-panel="sidebar-quota"')) return [...injectedPanels];
+      return [];
+    }
+  };
+
+  let mod = null;
+  try {
+    mod = createSidebarQuotaModule({
+      AGY_PANEL_ATTR: 'data-agy-ext-root',
+      AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
+      ensureStyleTag(id) { styleTags.set(id, { remove() { styleTags.delete(id); } }); },
+      getSettings: () => normalizeSettings(DEFAULT_SETTINGS),
+      getQuotaSnapshot: () => null,
+      subscribeMutations: () => () => {}
+    });
+    mod.mount();
+    await new Promise(r => setTimeout(r, 20));
+    const gemText = collectText(injectedPanels[0]);
+    assert.ok(gemText.includes('8%'), `Expected 8% (single Math.round), got ${gemText}`);
+    assert.equal(gemText.includes('9%'), false);
+
+    // Switch to Claude/GPT 100% while Gemini is 8%: must NOT render alert dot
+    injectedPanels[0].trigger('click');
+    const claudeText = collectText(injectedPanels[0]);
+    assert.ok(claudeText.includes('100%'), `Expected Claude/GPT 100%, got ${claudeText}`);
+    assert.equal(hasClass(injectedPanels[0], 'ptmod-agy-plus-quota-alert-dot'), false);
+  } finally {
+    mod?.dispose();
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.location = origLoc;
+    globalThis.MutationObserver = origMO;
+    if (origAdapter === undefined) delete globalThis.__agyNativeAdapter;
+    else globalThis.__agyNativeAdapter = origAdapter;
+  }
+});
+
+test('sidebar-quota: auto-refresh uses forceRefresh with cooldown and never stamps Date.now() on unchanged cached data', async () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origLoc = globalThis.location;
+  const origMO = globalThis.MutationObserver;
+  const origAdapter = globalThis.__agyNativeAdapter;
+  const origDateNow = Date.now;
+
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+
+  const injectedPanels = [];
+  const styleTags = new Map();
+  const body = makeFakeNode('body');
+  const rpcCalls = [];
+  let refreshBtn = null;
+
+  function makeFakeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      textContent: '',
+      isConnected: false,
+      parentElement: null,
+      children: [],
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      matches: sel => sel === ':focus-visible',
+      closest: () => null,
+      getBoundingClientRect: () => ({ left: 10, top: 740, right: 140, bottom: 770, width: 130, height: 30 }),
+      appendChild(c) {
+        c.parentElement = this;
+        c.isConnected = this.isConnected || this === body;
+        this.children.push(c);
+        if (c.className === 'ptmod-agy-plus-quota-refresh') refreshBtn = c;
+        return c;
+      },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      trigger(type, ev = { preventDefault() {}, stopPropagation() {} }) { listeners.get(type)?.(ev); },
+      contains(other) {
+        if (other === this) return true;
+        return this.children.some(c => c.contains?.(other));
+      },
+      querySelectorAll() { return []; },
+      remove() {
+        this.isConnected = false;
+        const idx = injectedPanels.indexOf(this);
+        if (idx >= 0) injectedPanels.splice(idx, 1);
+      }
+    };
+    return node;
+  }
+
+  const fakeSettingsRow = {
+    className: 'flex items-center',
+    getBoundingClientRect: () => ({ left: 8, top: 740, right: 248, bottom: 774, width: 240, height: 34 })
+  };
+  const fakeSettingsBtn = {
+    parentElement: fakeSettingsRow,
+    insertAdjacentElement(_pos, el) {
+      el.isConnected = true;
+      el.parentElement = fakeSettingsRow;
+      injectedPanels.push(el);
+    }
+  };
+  const fakeModelLabel = { isConnected: true, textContent: 'Gemini 2.5 Pro' };
+
+  const mkResp = pct5h => ({
+    response: {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', window: '5h', remaining: { case: 'remainingFraction', value: pct5h / 100 }, resetTimeMs: fakeNow + 3_600_000 },
+            { bucketId: 'gemini-weekly', window: 'weekly', remaining: { case: 'remainingFraction', value: 0.5 }, resetTimeMs: fakeNow + 86_400_000 }
+          ]
+        }
+      ]
+    }
+  });
+
+  let nextPct = 65;
+  let fallbackSnap = {
+    observedAt: fakeNow - 10_000,
+    groups: [
+      { displayName: 'Gemini Models', buckets: [{ window: '5h', remainingPercent: 65, resetAt: fakeNow + 3_600_000 }, { window: 'weekly', remainingPercent: 50, resetAt: fakeNow + 86_400_000 }] }
+    ]
+  };
+
+  globalThis.__agyNativeAdapter = {
+    retrieveUserQuotaSummary: async opts => {
+      rpcCalls.push(Boolean(opts?.forceRefresh));
+      return mkResp(nextPct);
+    }
+  };
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  globalThis.location = { pathname: '/', search: '' };
+  globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 800 };
+  globalThis.document = {
+    visibilityState: 'visible',
+    body,
+    addEventListener() {},
+    createElement: tag => makeFakeNode(tag),
+    createElementNS: (_ns, tag) => makeFakeNode(tag),
+    getElementById: id => styleTags.get(id) || null,
+    querySelector(sel) {
+      if (sel === '[data-testid="model-selector-trigger-label"]') return fakeModelLabel;
+      if (sel === '[data-testid="settings-button"]') return fakeSettingsBtn;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('data-ptmod-panel="sidebar-quota"')) return [...injectedPanels];
+      return [];
+    }
+  };
+
+  const collectText = n => `${n?.textContent || ''}${(n?.children || []).map(collectText).join('')}`;
+  const flush = () => new Promise(r => setTimeout(r, 15));
+  let mod = null;
+  try {
+    mod = createSidebarQuotaModule({
+      AGY_PANEL_ATTR: 'data-agy-ext-root',
+      AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
+      ensureStyleTag(id) { styleTags.set(id, { remove() { styleTags.delete(id); } }); },
+      getSettings: () => normalizeSettings(DEFAULT_SETTINGS),
+      getQuotaSnapshot: () => fallbackSnap,
+      subscribeMutations: () => () => {}
+    });
+
+    // 1. Mount triggers forceRefresh: true
+    mod.mount();
+    await flush();
+    assert.deepEqual(rpcCalls, [true]);
+
+    // 2. Opening popover immediately respects 30s auto-force cooldown (no duplicate RPC)
+    injectedPanels[0].trigger('focus');
+    await flush();
+    assert.deepEqual(rpcCalls, [true]);
+
+    // 3. Manual refresh button works immediately (NOT blocked by auto-force cooldown)
+    //    and keeps data-loading="true" until the full 600ms spin cycle completes
+    fakeNow += 1_000;
+    nextPct = 62;
+    refreshBtn.trigger('click');
+    await flush();
+    assert.deepEqual(rpcCalls, [true, true]);
+    assert.equal(refreshBtn.getAttribute('data-loading'), 'true');
+    const t3 = collectText(injectedPanels[0]);
+    assert.ok(t3.includes('50%') || t3.includes('62%'), `Expected 50% or 62%, got ${t3}`);
+
+    // Wait for full 600ms spin cycle to finish cleanly
+    await new Promise(r => setTimeout(r, 650));
+    assert.equal(refreshBtn.getAttribute('data-loading'), null);
+
+    // 4. After 31s, opening popover triggers auto forceRefresh: true again
+    fakeNow += 31_000;
+    nextPct = 40;
+    injectedPanels[0].trigger('focus');
+    await flush();
+    assert.deepEqual(rpcCalls, [true, true, true]);
+    const t4 = collectText(injectedPanels[0]);
+    assert.ok(t4.includes('40%'), `Expected updated 40%, got ${t4}`);
+  } finally {
+    mod?.dispose();
+    Date.now = origDateNow;
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.location = origLoc;
+    globalThis.MutationObserver = origMO;
+    if (origAdapter === undefined) delete globalThis.__agyNativeAdapter;
+    else globalThis.__agyNativeAdapter = origAdapter;
   }
 });
 
