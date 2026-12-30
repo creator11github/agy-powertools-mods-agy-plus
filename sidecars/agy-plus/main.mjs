@@ -21,6 +21,7 @@ const SETTINGS_PATH = join(DATA_DIR, 'settings.json');
 const PID_PATH = join(DATA_DIR, 'runtime.pid');
 const TITLE_LOG_PATH = join(DATA_DIR, 'title-regen.log');
 const MARKETPLACE_CACHE_PATH = join(DATA_DIR, 'marketplace-i18n-cache.json');
+const MARKETPLACE_AI_CACHE_PATH = join(DATA_DIR, 'marketplace-i18n-ai-cache.json');
 const VERSION = (() => {
   try {
     return JSON.parse(readFileSync(join(PLUGIN_ROOT, 'plugin.json'), 'utf8')).version || '1.0.0';
@@ -479,8 +480,9 @@ export function createSidecarApiServer({
   ptDataDir = PT_DATA_DIR,
   ptQuotaPath = PT_QUOTA_PATH,
   ptAiProvidersPath = PT_AI_PROVIDERS_PATH,
-  titleLogPath = TITLE_LOG_PATH,
-  marketplaceCachePath = MARKETPLACE_CACHE_PATH,
+  titleLogPath = join(dataDir, 'title-regen.log'),
+  marketplaceCachePath = join(dataDir, 'marketplace-i18n-cache.json'),
+  marketplaceAiCachePath = join(dataDir, 'marketplace-i18n-ai-cache.json'),
   activeTitleRegens = new Set(),
   getConversationMap = () => ({}),
   onSettingsSaved = null,
@@ -495,7 +497,8 @@ export function createSidecarApiServer({
   openExternalFn = openExternalInSystemBrowser
 }) {
   const expectedAuthBuf = Buffer.from(`Bearer ${apiToken}`, 'utf8');
-  const marketplaceCache = loadTranslationCache(marketplaceCachePath);
+  const marketplaceCache = loadTranslationCache(marketplaceCachePath, { persistIfCleaned: true });
+  const marketplaceAiCache = loadTranslationCache(marketplaceAiCachePath, { persistIfCleaned: true });
   let marketplaceCacheGen = 0;
 
   function isAuthorized(authHeader) {
@@ -594,9 +597,15 @@ export function createSidecarApiServer({
       try {
         const body = await readJsonBody(req, 262144);
         const reqCacheGen = marketplaceCacheGen;
+        const settings = loadSettings(dataDir);
+        const translateModel = settings.betterUi?.marketplaceTranslateModel || '';
         const result = await translateBatchFn(body?.texts, {
           cachePath: marketplaceCachePath,
           memoryCache: marketplaceCache,
+          aiCachePath: marketplaceAiCachePath,
+          aiMemoryCache: marketplaceAiCache,
+          translateModel,
+          ptDataDir,
           shouldPersistCache: () => reqCacheGen === marketplaceCacheGen
         });
         sendJson(res, 200, result);
@@ -610,7 +619,9 @@ export function createSidecarApiServer({
     if (req.method === 'POST' && req.url === '/api/translate-cache/clear') {
       marketplaceCacheGen += 1;
       for (const k of Object.keys(marketplaceCache)) delete marketplaceCache[k];
-      clearCacheFn(marketplaceCachePath);
+      for (const k of Object.keys(marketplaceAiCache)) delete marketplaceAiCache[k];
+      if (existsSync(marketplaceCachePath)) clearCacheFn(marketplaceCachePath);
+      if (existsSync(marketplaceAiCachePath)) clearCacheFn(marketplaceAiCachePath);
       sendJson(res, 200, { ok: true });
       return;
     }

@@ -5,7 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { htmlToMarkdown } from '../lib/html-to-markdown.mjs';
-import { translateMarketplaceBatch } from '../lib/marketplace-translator.mjs';
+import {
+  isSuspiciousTranslation,
+  loadTranslationCache,
+  parseAiTranslationJson,
+  translateMarketplaceBatch
+} from '../lib/marketplace-translator.mjs';
 import { positionFixedOverlay } from '../lib/modules/dom-utils.js';
 import { createContextMenuModule } from '../lib/modules/context-menu.js';
 import { createMarketplaceTranslateModule } from '../lib/modules/marketplace-translate.js';
@@ -14,7 +19,7 @@ import { createQuickPolishModule } from '../lib/modules/quick-polish.js';
 import { createSidebarColoringModule } from '../lib/modules/sidebar-coloring.js';
 import { createSidebarQuotaModule } from '../lib/modules/sidebar-quota.js';
 import { createTitleRegeneratorModule } from '../lib/modules/title-regenerator.js';
-import { shouldTranslateMarketplaceText } from '../lib/marketplace-shared.mjs';
+import { shouldTranslateMarketplaceText, STATIC_MARKETPLACE_DICT } from '../lib/marketplace-shared.mjs';
 import { DEFAULT_SETTINGS, normalizeSettings } from '../lib/settings.mjs';
 import {
   extractCompactTranscriptContext,
@@ -1861,5 +1866,468 @@ test('paste-mode: yields >=2000-char rich HTML pastes to Powertools pasteCollaps
   } finally {
     mod.dispose();
     globalThis.document = origDoc;
+  }
+});
+
+test('marketplace-shared: no identity static dict entries and detail short terms are covered', () => {
+  for (const [k, v] of Object.entries(STATIC_MARKETPLACE_DICT)) {
+    assert.notEqual(v, k, `STATIC_MARKETPLACE_DICT must not contain identity entry "${k}"`);
+  }
+  assert.equal(shouldTranslateMarketplaceText('Google Workspace'), false);
+  assert.equal(shouldTranslateMarketplaceText('Google Antigravity SDK'), false);
+  assert.equal(shouldTranslateMarketplaceText('Google Drive'), false);
+  assert.equal(shouldTranslateMarketplaceText('Chrome DevTools'), false);
+  assert.equal(shouldTranslateMarketplaceText('See the'), true);
+  assert.equal(shouldTranslateMarketplaceText('workflow guide'), true);
+  assert.equal(shouldTranslateMarketplaceText('Learn more'), true);
+  for (const term of ['File', 'Purpose', 'Maintain', 'Plugin icon', 'Generated from', 'Antigravity manifest']) {
+    assert.equal(shouldTranslateMarketplaceText(term), true);
+    assert.ok(STATIC_MARKETPLACE_DICT[term], `Missing static translation for "${term}"`);
+  }
+});
+
+test('marketplace-translator: rejects half-translated outputs, switches to POST & cleans polluted cache', async () => {
+  // Suspicious output detection catches half-translated English clauses
+  assert.equal(
+    isSuspiciousTranslation(
+      'Researches questions across Notion sources and synthesizes cited briefs. Use when answering requires discovering and reconciling workspace information, optionally with external research.',
+      '研究 Notion 来源的问题并综合引用的摘要。 Use when answering requires discovering and reconciling workspace information, optionally with external research.'
+    ),
+    true
+  );
+  // Normal technical Chinese with short English identifiers must NOT be flagged
+  assert.equal(
+    isSuspiciousTranslation(
+      'Use Genie 4 (models/genie-4) with Live Interactions API (WebRTC or WebSocket interactions.connect) for apps.',
+      '使用 Genie 4（models/genie-4）通过 Live Interactions API（WebRTC 或 WebSocket interactions.connect）构建应用。'
+    ),
+    false
+  );
+
+  // Polluted disk cache is auto-cleaned on load with persistIfCleaned: true
+  const tmpDir = mkdtempSync(join(tmpdir(), 'agy-mp-clean-'));
+  const cachePath = join(tmpDir, 'cache.json');
+  try {
+    writeFileSync(cachePath, JSON.stringify({
+      'Researches questions across Notion sources and synthesizes cited briefs. Use when answering requires discovering and reconciling workspace information.': '研究 Notion 来源的问题。 Use when answering requires discovering and reconciling workspace information.',
+      'Deploy and host your apps, sites, and their backends.': '部署与托管你的应用、网站及后端服务。'
+    }, null, 2), 'utf8');
+
+    const loaded = loadTranslationCache(cachePath, { persistIfCleaned: true });
+    assert.deepEqual(Object.keys(loaded), ['Deploy and host your apps, sites, and their backends.']);
+    const persisted = JSON.parse(readFileSync(cachePath, 'utf8'));
+    assert.deepEqual(Object.keys(persisted), ['Deploy and host your apps, sites, and their backends.']);
+
+    // Batch returns a half-translated item -> automatically retried single-item; long payload uses POST
+    const srcA = 'Researches questions across Notion sources and synthesizes cited briefs. Use when answering requires discovering and reconciling workspace information and returning findings.';
+    const srcB = 'Reduce Antigravity task latency with batched search, atomic multi-hunk edits, symbol-aware slice reading, and concurrent checks.';
+    const longPad = ' ' + 'extra '.repeat(180) + 'context for POST threshold testing.';
+    const srcLong = `Manage your Cloudflare Workers and KV storage deployments reliably.${longPad}`;
+
+    const methodsSeen = [];
+    let singleRetryCount = 0;
+    const mockFetcher = async (url, init = {}) => {
+      const method = (init.method || 'GET').toUpperCase();
+      methodsSeen.push(method);
+      const q = method === 'POST'
+        ? new URLSearchParams(String(init.body || '')).get('q') || ''
+        : new URL(url).searchParams.get('q') || '';
+      if (q.includes('###AGYSEP99###')) {
+        const parts = q.split(/\n###AGYSEP99###\n/);
+        const translatedParts = parts.map(part => {
+          if (part.includes('Researches questions')) {
+            return '研究 Notion 来源的问题。 Use when answering requires discovering and reconciling workspace information and returning findings.';
+          }
+          return '通过批量搜索和原子编辑来减少 Antigravity 任务延迟。';
+        });
+        return { ok: true, json: async () => [[[translatedParts.join('\n###AGYSEP99###\n'), q]]] };
+      }
+      singleRetryCount += 1;
+      if (q.includes('Researches questions')) {
+        return { ok: true, json: async () => [[['研究 Notion 来源的问题并综合引用的摘要，在需要整合工作区信息并返回结果时使用。', q]]] };
+      }
+      return { ok: true, json: async () => [[['可靠地管理您的 Cloudflare Workers 与 KV 存储部署。', q]]] };
+    };
+
+    const mem = {};
+    const res = await translateMarketplaceBatch([srcA, srcB, srcLong], {
+      cachePath,
+      memoryCache: mem,
+      fetcher: mockFetcher
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.failedCount, 0);
+    assert.ok(singleRetryCount >= 1, 'Half-translated batch item must trigger single-item retry');
+    assert.ok(methodsSeen.includes('POST'), 'Long translation payload (>1200 chars) must use POST');
+    assert.ok(res.translations[srcA].includes('Notion') && !res.translations[srcA].includes('Use when answering'));
+    assert.ok(res.translations[srcB].includes('Antigravity'));
+
+    // Upstream total failure returns ok: false + transientError: true and does NOT pollute cache
+    const failRes = await translateMarketplaceBatch(
+      ['Completely uncached plugin description that fails upstream.'],
+      {
+        memoryCache: mem,
+        fetcher: async () => { throw new Error('network down'); }
+      }
+    );
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.transientError, true);
+    assert.equal(failRes.failedCount, 1);
+    assert.equal(mem['Completely uncached plugin description that fails upstream.'], undefined);
+
+    // HTTP 200 returning unchanged text must return ok: true WITHOUT transientError (prevents 3s retry loop)
+    const unchangedRes = await translateMarketplaceBatch(
+      ['Cloudflare Workers Durable Objects'],
+      {
+        memoryCache: mem,
+        fetcher: async (url) => {
+          const q = new URL(url).searchParams.get('q') || '';
+          return { ok: true, json: async () => [[[q, q]]] };
+        }
+      }
+    );
+    assert.equal(unchangedRes.ok, true);
+    assert.equal(unchangedRes.transientError, undefined);
+    assert.equal(unchangedRes.failedCount, 1);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('marketplace-translate: recovers from cold-start ok:false via onEndpointReady, scans non-main + dialog together, skips split links & sidebar', async () => {
+  const origDoc = globalThis.document;
+  const origLoc = globalThis.location;
+  const origNodeFilter = globalThis.NodeFilter;
+  const origMO = globalThis.MutationObserver;
+
+  const styleTags = new Map();
+  const settings = normalizeSettings(DEFAULT_SETTINGS);
+
+  function makeFakeEl(tag, { testId = null, role = null, cls = '' } = {}) {
+    const attrs = new Map();
+    if (testId) attrs.set('data-testid', testId);
+    if (role) attrs.set('role', role);
+    const children = [];
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      className: cls,
+      style: {},
+      dataset: {},
+      textContent: '',
+      isConnected: true,
+      parentElement: null,
+      children,
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      appendChild(c) { c.parentElement = this; c.isConnected = true; children.push(c); return c; },
+      addEventListener() {},
+      contains(other) { return other === this || children.includes(other); },
+      closest(sel) {
+        if (cls.includes('bg-sidebar') && sel.includes('.bg-sidebar')) return this;
+        return this.parentElement?.closest?.(sel) || null;
+      },
+      querySelector(sel) {
+        if (sel === '.ptmod-agy-plus-mp-pill-label') return children[1] || null;
+        return null;
+      },
+      querySelectorAll: () => [],
+      remove() { this.isConnected = false; this.parentElement = null; }
+    };
+    return el;
+  }
+
+  const mpContainer = makeFakeEl('div', { testId: 'customizations-marketplace' });
+  const dialogContainer = makeFakeEl('div', { role: 'dialog' });
+  const sidebarContainer = makeFakeEl('div', { cls: 'bg-sidebar' });
+
+  // Split external link 1 (trailing icon split): "See the workflow guid" + <span>"e"</span>
+  const linkEl = makeFakeEl('a');
+  const tailSpan = makeFakeEl('span');
+  const tailTextNode = { nodeType: 3, isConnected: true, nodeValue: 'e', parentElement: tailSpan };
+  tailSpan.firstChild = tailTextNode;
+  tailSpan.textContent = 'e';
+
+  // Split external link 2 (GitHub leading + trailing icon split): <span><svg/>"h"</span> + "ttps://github.com/org/repo" + <span>"o"</span>
+  const ghUrlLink = makeFakeEl('a');
+  const ghLeadSpan = makeFakeEl('span');
+  const ghLeadText = { nodeType: 3, isConnected: true, nodeValue: 'h', parentElement: ghLeadSpan };
+  ghLeadSpan.lastChild = ghLeadText;
+  const ghTailSpan = makeFakeEl('span');
+  const ghTailText = { nodeType: 3, isConnected: true, nodeValue: 'o', parentElement: ghTailSpan };
+  ghTailSpan.firstChild = ghTailText;
+
+  const pageNode = {
+    isConnected: true,
+    nodeValue: 'Deploy full-stack web apps with zero configuration.',
+    parentElement: mpContainer
+  };
+  const identityNode = {
+    isConnected: true,
+    nodeValue: 'Identity Stay Same',
+    parentElement: mpContainer
+  };
+  const splitLinkNode = {
+    isConnected: true,
+    nodeValue: 'See the workflow guid',
+    parentElement: linkEl,
+    nextSibling: tailSpan
+  };
+  const splitGhUrlNode = {
+    isConnected: true,
+    nodeValue: 'ttps://github.com/org/rep',
+    parentElement: ghUrlLink,
+    previousSibling: ghLeadSpan,
+    nextSibling: ghTailSpan
+  };
+  const dialogNode = {
+    isConnected: true,
+    nodeValue: 'Configure project workflows and review generated guides.',
+    parentElement: dialogContainer
+  };
+  const sidebarNode = {
+    isConnected: true,
+    nodeValue: 'This sidebar conversation title must never be translated.',
+    parentElement: sidebarContainer
+  };
+
+  const nodesByRoot = new Map([
+    [mpContainer, [pageNode, identityNode, splitLinkNode, splitGhUrlNode, sidebarNode]],
+    [dialogContainer, [dialogNode]]
+  ]);
+
+  const fakeBody = makeFakeEl('body');
+  globalThis.NodeFilter = { SHOW_TEXT: 4 };
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.location = { pathname: '/customizations', search: '' };
+  globalThis.document = {
+    documentElement: {},
+    body: fakeBody,
+    createElement: tag => makeFakeEl(tag),
+    getElementById: id => styleTags.get(id) || null,
+    // Simulate new Antigravity DOM: NO <main>, only [data-testid="customizations-marketplace"]
+    querySelector: sel => (sel === '[data-testid="customizations-marketplace"]' ? mpContainer : null),
+    querySelectorAll: sel => (sel.includes('[role="dialog"]') ? [dialogContainer] : []),
+    createTreeWalker(root) {
+      const list = nodesByRoot.get(root) || [];
+      let idx = 0;
+      return { nextNode: () => (idx < list.length ? list[idx++] : null) };
+    }
+  };
+
+  let endpointReady = false;
+  const batches = [];
+  const mod = createMarketplaceTranslateModule({
+    AGY_PANEL_ATTR: 'data-agy-ext-root',
+    AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
+    STATIC_MARKETPLACE_DICT: Object.freeze({ 'Identity Stay Same': 'Identity Stay Same' }),
+    shouldTranslateMarketplaceText,
+    ensureStyleTag(id) {
+      styleTags.set(id, { remove() { styleTags.delete(id); } });
+    },
+    getSettings: () => settings,
+    async translateMarketplaceBatch(batch) {
+      batches.push([...batch]);
+      if (!endpointReady) return { ok: false, translations: {} };
+      return {
+        ok: true,
+        translations: {
+          'Deploy full-stack web apps with zero configuration.': '零配置部署全栈 Web 应用。',
+          'Configure project workflows and review generated guides.': '配置项目工作流并审阅生成的指南。',
+          'See the workflow guide': '查看工作流指南'
+        }
+      };
+    }
+  });
+
+  try {
+    mod.mount();
+    await new Promise(r => setTimeout(r, 340));
+
+    // Cold start failed (ok: false) — should have attempted BOTH page + dialog + reassembled split link, excluding sidebar, split URL & identity dict
+    assert.equal(batches.length, 1);
+    assert.deepEqual(batches[0].sort(), [
+      'Configure project workflows and review generated guides.',
+      'Deploy full-stack web apps with zero configuration.',
+      'See the workflow guide'
+    ]);
+    assert.equal(pageNode.nodeValue, 'Deploy full-stack web apps with zero configuration.');
+    assert.equal(dialogNode.nodeValue, 'Configure project workflows and review generated guides.');
+    assert.equal(splitLinkNode.nodeValue, 'See the workflow guid');
+    assert.equal(tailTextNode.nodeValue, 'e');
+
+    // Sidecar endpoint becomes ready -> onEndpointReady must clear cooldown and immediately retry
+    endpointReady = true;
+    mod.onEndpointReady();
+    await new Promise(r => setTimeout(r, 340));
+
+    assert.equal(batches.length, 2);
+    assert.equal(pageNode.nodeValue, '零配置部署全栈 Web 应用。');
+    assert.equal(dialogNode.nodeValue, '配置项目工作流并审阅生成的指南。');
+    // Reassembled split external link is translated cleanly while preserving the trailing nowrap span
+    assert.equal(splitLinkNode.nodeValue, '查看工作流指');
+    assert.equal(tailTextNode.nodeValue, '南');
+    // Reassembled split GitHub URL is recognized as a URL and untouched
+    assert.equal(ghLeadText.nodeValue, 'h');
+    assert.equal(splitGhUrlNode.nodeValue, 'ttps://github.com/org/rep');
+    assert.equal(ghTailText.nodeValue, 'o');
+    assert.equal(sidebarNode.nodeValue, 'This sidebar conversation title must never be translated.');
+    assert.equal(identityNode.nodeValue, 'Identity Stay Same');
+
+    // Unchanged/untranslatable text returned under ok:true must NOT trigger periodic polling retries
+    const unchangedNode = {
+      isConnected: true,
+      nodeValue: 'Cloudflare Workers Durable Objects',
+      parentElement: mpContainer
+    };
+    nodesByRoot.get(mpContainer).push(unchangedNode);
+    mod.onSettingsChange(settings);
+    await new Promise(r => setTimeout(r, 340));
+    const countAfterUnchanged = batches.length;
+    assert.equal(countAfterUnchanged, 3);
+    // Re-triggering scan must NOT re-request the skipped item
+    mod.onSettingsChange(settings);
+    await new Promise(r => setTimeout(r, 340));
+    assert.equal(batches.length, countAfterUnchanged);
+
+    // Dispose must cleanly restore the split external link back to its exact original head + tail
+    mod.dispose();
+    assert.equal(splitLinkNode.nodeValue, 'See the workflow guid');
+    assert.equal(tailTextNode.nodeValue, 'e');
+  } finally {
+    mod.dispose();
+    globalThis.document = origDoc;
+    globalThis.location = origLoc;
+    globalThis.NodeFilter = origNodeFilter;
+    globalThis.MutationObserver = origMO;
+  }
+});
+
+test('marketplace-translator AI mode: strictly uses AI without Google fallback, isolates AI cache, and keeps product names verbatim', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'agy-mp-ai-'));
+  const googleCachePath = join(tmpDir, 'google-cache.json');
+  const aiCachePath = join(tmpDir, 'ai-cache.json');
+  try {
+    const s1 = 'Build a populated engineering home in Notion where next actions are clear.';
+    const s2 = 'Deploy and manage Cloudflare Workers with zero configuration.';
+
+    // parseAiTranslationJson handles fenced markdown JSON and noisy wrappers
+    assert.deepEqual(parseAiTranslationJson('```json\n{"0":"测试"}\n```'), { '0': '测试' });
+    assert.deepEqual(parseAiTranslationJson('结果如下：{"0":"通过"} 完毕'), { '0': '通过' });
+
+    const fakeResolved = {
+      ok: true,
+      providerId: 'prov_test',
+      providerName: 'Test Gemini',
+      protocol: 'gemini',
+      model: 'gemini-4-hydrogen'
+    };
+
+    // 1. AI mode translates s1 via AI; omitted s2 does NOT fall back to Google Translate
+    let aiCalls = 0;
+    let googleFetchCalls = 0;
+    const res1 = await translateMarketplaceBatch([s1, s2], {
+      cachePath: googleCachePath,
+      aiCachePath,
+      translateModel: '',
+      resolveProvider: async () => fakeResolved,
+      completeFn: async () => {
+        aiCalls += 1;
+        return { text: JSON.stringify({ '0': '在 Notion 中构建内容充实、下一步行动清晰的工程主页。' }) };
+      },
+      fetcher: async () => {
+        googleFetchCalls += 1;
+        throw new Error('AI mode must never fall back to Google Translate');
+      }
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.engine, 'ai');
+    assert.equal(aiCalls, 1);
+    assert.equal(googleFetchCalls, 0);
+    assert.equal(res1.translations[s1], '在 Notion 中构建内容充实、下一步行动清晰的工程主页。');
+    assert.equal(res1.translations[s2], undefined);
+
+    // Verify AI cache stores ONLY AI-translated s1, and Google cache file was NOT created
+    const persistedAi = loadTranslationCache(aiCachePath);
+    assert.equal(persistedAi[s1], '在 Notion 中构建内容充实、下一步行动清晰的工程主页。');
+    assert.equal(persistedAi[s2], undefined);
+    assert.equal(existsSync(googleCachePath), false, 'AI mode must NOT create or write Google cache file');
+
+    // 2. Second AI call for s1 hits AI disk cache with ZERO AI or Google calls
+    const res2 = await translateMarketplaceBatch([s1], {
+      cachePath: googleCachePath,
+      aiCachePath,
+      translateModel: '',
+      resolveProvider: async () => fakeResolved,
+      completeFn: async () => {
+        aiCalls += 1;
+        return { text: '{}' };
+      }
+    });
+    assert.equal(res2.engine, 'ai');
+    assert.equal(aiCalls, 1);
+    assert.equal(res2.translations[s1], '在 Notion 中构建内容充实、下一步行动清晰的工程主页。');
+
+    // 3. Explicit 'google' mode skips AI completely and writes/reads Google cache
+    const resGoogle = await translateMarketplaceBatch([s1], {
+      cachePath: googleCachePath,
+      aiCachePath,
+      translateModel: 'google',
+      resolveProvider: async () => { throw new Error('must not resolve provider in google mode'); },
+      fetcher: async () => ({
+        ok: true,
+        json: async () => [[['在 Notion 中构建清晰的工程主页。', s1]]]
+      })
+    });
+    assert.equal(resGoogle.engine, 'google');
+    assert.equal(resGoogle.translations[s1], '在 Notion 中构建清晰的工程主页。');
+    assert.equal(existsSync(googleCachePath), true);
+
+    // 4. AI intentionally keeping product/model names verbatim succeeds cleanly with ZERO Google calls
+    let fallbackHit = 0;
+    const resKept = await translateMarketplaceBatch(
+      ['Gemini Live 1', 'Gemini Live Duplex 1', 'Build low-latency voice apps with'],
+      {
+        cachePath: googleCachePath,
+        aiCachePath,
+        translateModel: '',
+        resolveProvider: async () => fakeResolved,
+        completeFn: async () => ({
+          text: JSON.stringify({
+            '0': 'Gemini Live 1',
+            '1': 'Gemini Live Duplex 1',
+            '2': '构建低延迟语音应用，支持'
+          })
+        }),
+        fetcher: async () => {
+          fallbackHit += 1;
+          throw new Error('kept-original product names must never fall back to Google');
+        }
+      }
+    );
+    assert.equal(resKept.ok, true);
+    assert.equal(resKept.engine, 'ai');
+    assert.equal(fallbackHit, 0);
+    assert.equal(resKept.translations['Gemini Live 1'], undefined);
+    assert.equal(resKept.translations['Build low-latency voice apps with'], '构建低延迟语音应用，支持');
+
+    // 5. Settings validation accepts '', 'google', and 'prov::model', rejects invalid strings
+    assert.equal(normalizeSettings({ betterUi: { marketplaceTranslateModel: '' } }).betterUi.marketplaceTranslateModel, '');
+    assert.equal(normalizeSettings({ betterUi: { marketplaceTranslateModel: 'google' } }).betterUi.marketplaceTranslateModel, 'google');
+    assert.equal(
+      normalizeSettings({ betterUi: { marketplaceTranslateModel: 'prov_1::gemini-4-hydrogen' } }).betterUi.marketplaceTranslateModel,
+      'prov_1::gemini-4-hydrogen'
+    );
+    assert.equal(
+      normalizeSettings({ betterUi: { marketplaceTranslateModel: 'bad model without sep' } }).betterUi.marketplaceTranslateModel,
+      ''
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

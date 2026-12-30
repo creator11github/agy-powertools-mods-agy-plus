@@ -106,10 +106,12 @@ test('sidecar HTTP API: auth, settings validation, 413 oversized body, null body
   const server = createSidecarApiServer({
     apiToken: token,
     dataDir: dir,
+    ptDataDir: dir,
     marketplaceCachePath: cachePath,
     onSettingsSaved: next => savedEvents.push(next),
     translateBatchFn: (texts, opts) => translateMarketplaceBatch(texts, {
       ...opts,
+      translateModel: 'google',
       fetcher: async () => {
         releaseTranslate();
         await new Promise(resolve => { finishTranslate = resolve; });
