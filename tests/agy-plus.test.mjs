@@ -268,6 +268,8 @@ test('renderer bundle: generates valid JS syntax with all 9 active modules and n
   assert.match(expr, /findWebLinkAnchor/);
   assert.match(expr, /detectActiveModelGroup/);
   assert.match(expr, /Tighten redundant vertical whitespace/);
+  assert.match(expr, /mask-image:\s*none\s*!important/);
+  assert.doesNotMatch(expr, /\[data-agy-powertools-root="overview-quota"\]\s*\{\s*display:\s*none/);
   assert.doesNotMatch(expr, /createNativeI18nOverlayModule/);
   assert.doesNotMatch(expr, /formatI18nTemplate/);
   assert.doesNotMatch(expr, /installNotificationFilter/);

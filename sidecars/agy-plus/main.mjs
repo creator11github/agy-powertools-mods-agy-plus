@@ -17,11 +17,9 @@ const DATA_DIR = join(GEMINI_ROOT, 'antigravity', 'plugin_data', PLUGIN_ID);
 const PT_DATA_DIR = join(GEMINI_ROOT, 'antigravity', 'plugin_data', 'agy-powertools');
 const PT_QUOTA_PATH = join(PT_DATA_DIR, 'quota-snapshots.json');
 const PT_AI_PROVIDERS_PATH = join(PT_DATA_DIR, 'ai-providers.json');
+const PT_SETTINGS_PATH = join(PT_DATA_DIR, 'settings.json');
 const SETTINGS_PATH = join(DATA_DIR, 'settings.json');
 const PID_PATH = join(DATA_DIR, 'runtime.pid');
-const TITLE_LOG_PATH = join(DATA_DIR, 'title-regen.log');
-const MARKETPLACE_CACHE_PATH = join(DATA_DIR, 'marketplace-i18n-cache.json');
-const MARKETPLACE_AI_CACHE_PATH = join(DATA_DIR, 'marketplace-i18n-ai-cache.json');
 const VERSION = (() => {
   try {
     return JSON.parse(readFileSync(join(PLUGIN_ROOT, 'plugin.json'), 'utf8')).version || '1.0.0';
@@ -75,6 +73,23 @@ export function saveSettings(patch, dataDir = DATA_DIR) {
   atomicWriteJson(primary, next);
   try { atomicWriteJson(backup, next); } catch {}
   return next;
+}
+
+export function readPowertoolsPasteConfig(ptSettingsPath = PT_SETTINGS_PATH) {
+  const fallback = { pasteCollapse: false, pasteCollapseThreshold: 2000 };
+  try {
+    if (!existsSync(ptSettingsPath)) return fallback;
+    const raw = JSON.parse(readFileSync(ptSettingsPath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fallback;
+    const pasteCollapse = raw.enabled !== false && raw.pasteCollapse === true;
+    const num = Number(raw.pasteCollapseThreshold);
+    const pasteCollapseThreshold = Number.isFinite(num)
+      ? Math.min(100000, Math.max(200, Math.round(num)))
+      : 2000;
+    return { pasteCollapse, pasteCollapseThreshold };
+  } catch {
+    return fallback;
+  }
 }
 
 export function readLatestQuotaSnapshot(quotaFilePath = PT_QUOTA_PATH) {
@@ -221,7 +236,8 @@ export function buildRendererBundle({
   settings,
   quotaSnapshot = null,
   conversationMap = {},
-  availableModels = []
+  availableModels = [],
+  ptPasteConfig = { pasteCollapse: false, pasteCollapseThreshold: 2000 }
 }) {
   const { combined, hash } = getCachedBundleSource();
   const expr = `(() => {
@@ -231,6 +247,7 @@ export function buildRendererBundle({
     globalThis.__agyPlus.applyQuotaSnapshot(${JSON.stringify(quotaSnapshot)});
     globalThis.__agyPlus.applyConversationMap(${JSON.stringify(conversationMap)});
     globalThis.__agyPlus.applyAvailableModels?.(${JSON.stringify(availableModels)});
+    globalThis.__agyPlus.applyPtPasteConfig?.(${JSON.stringify(ptPasteConfig)});
     return { status: 'updated', version: globalThis.__agyPlus.version, modules: globalThis.__agyPlus.listModules() };
   }
 ${combined}
@@ -240,9 +257,11 @@ ${combined}
     initialQuota: ${JSON.stringify(quotaSnapshot)},
     initialConversationMap: ${JSON.stringify(conversationMap)},
     initialAvailableModels: ${JSON.stringify(availableModels)},
+    initialPtPasteConfig: ${JSON.stringify(ptPasteConfig)},
     apiOrigin: ${JSON.stringify(apiOrigin)},
     apiToken: ${JSON.stringify(apiToken)},
     FONT_BOUNDS,
+    NON_TEXT_MODEL_RE,
     TYPOGRAPHY_STYLE_ID,
     normalizeSettings,
     buildTypographyCss,
@@ -659,8 +678,10 @@ async function startSidecar() {
   }
   let lastSettingsHash = createHash('sha256').update(JSON.stringify(currentSettings)).digest('hex').slice(0, 12);
   let lastQuotaStamp = fileStamp(PT_QUOTA_PATH);
+  let lastPtSettingsStamp = fileStamp(PT_SETTINGS_PATH);
   let lastProvidersStamp = '';
   let currentQuota = readLatestQuotaSnapshot();
+  let currentPtPasteConfig = readPowertoolsPasteConfig();
   let currentConvMap = {};
   let lastConvMapHash = '';
   let lastConvSyncAt = 0;
@@ -693,6 +714,13 @@ async function startSidecar() {
 
   async function broadcastModels(next) {
     const expr = `globalThis.__agyPlus?.applyAvailableModels?.(${JSON.stringify(next)});`;
+    for (const entry of clients.values()) {
+      void entry.client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
+    }
+  }
+
+  async function broadcastPtPasteConfig(next) {
+    const expr = `globalThis.__agyPlus?.applyPtPasteConfig?.(${JSON.stringify(next)});`;
     for (const entry of clients.values()) {
       void entry.client.send('Runtime.evaluate', { expression: expr }).catch(() => {});
     }
@@ -803,6 +831,13 @@ async function startSidecar() {
       quotaChanged = true;
     }
 
+    const nextPtSettingsStamp = fileStamp(PT_SETTINGS_PATH);
+    if (nextPtSettingsStamp !== lastPtSettingsStamp) {
+      lastPtSettingsStamp = nextPtSettingsStamp;
+      currentPtPasteConfig = readPowertoolsPasteConfig();
+      void broadcastPtPasteConfig(currentPtPasteConfig);
+    }
+
     const nextProvidersStamp = fileStamp(PT_AI_PROVIDERS_PATH);
     if (nextProvidersStamp !== lastProvidersStamp) {
       syncModelsBackground(nextProvidersStamp);
@@ -825,7 +860,8 @@ async function startSidecar() {
           settings: currentSettings,
           quotaSnapshot: currentQuota,
           conversationMap: currentConvMap,
-          availableModels
+          availableModels,
+          ptPasteConfig: currentPtPasteConfig
         }).expr;
       }
       return cachedExpr;

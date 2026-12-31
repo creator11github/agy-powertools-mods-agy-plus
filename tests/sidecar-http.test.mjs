@@ -11,6 +11,7 @@ import {
   createSidecarApiServer,
   loadSettings,
   readLatestQuotaSnapshot,
+  readPowertoolsPasteConfig,
   saveSettings
 } from '../sidecars/agy-plus/main.mjs';
 
@@ -231,6 +232,26 @@ test('sidecar HTTP API: auth, settings validation, 413 oversized body, null body
     assert.equal(notFound.status, 404);
   } finally {
     await new Promise(resolve => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sidecar readPowertoolsPasteConfig: reads pasteCollapse toggle & clamped threshold cleanly', () => {
+  const dir = join(tmpdir(), `agy-plus-pt-paste-${Date.now()}`);
+  mkdirSync(dir, { recursive: true });
+  const p = join(dir, 'settings.json');
+  try {
+    assert.deepEqual(readPowertoolsPasteConfig(p), { pasteCollapse: false, pasteCollapseThreshold: 2000 });
+
+    writeFileSync(p, JSON.stringify({ enabled: true, pasteCollapse: true, pasteCollapseThreshold: 1200 }), 'utf8');
+    assert.deepEqual(readPowertoolsPasteConfig(p), { pasteCollapse: true, pasteCollapseThreshold: 1200 });
+
+    writeFileSync(p, JSON.stringify({ enabled: false, pasteCollapse: true, pasteCollapseThreshold: 500 }), 'utf8');
+    assert.deepEqual(readPowertoolsPasteConfig(p), { pasteCollapse: false, pasteCollapseThreshold: 500 });
+
+    writeFileSync(p, JSON.stringify({ enabled: true, pasteCollapse: true, pasteCollapseThreshold: 50 }), 'utf8');
+    assert.deepEqual(readPowertoolsPasteConfig(p), { pasteCollapse: true, pasteCollapseThreshold: 200 });
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

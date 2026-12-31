@@ -15,14 +15,14 @@
 | 模块 ID | 功能说明 |
 | --- | --- |
 | `typography` | 界面正文 / 代码双字号精细调节（11–22px / 10–20px，0.5px 步进；官方仅提供 12/14/16px 全局三档且无独立代码字号；自动排除 `.xterm` 与图标字体） |
-| `settings-page` | 在设置页挂载独立 **Agy++** 分区，支持各模块开关、配色、标题模型与译文缓存管理 |
-| `paste-mode` | Codex 风格智能粘贴：富文本自动转干净 GFM Markdown（大文本自动礼让 Powertools） |
-| `context-menu` | 输入框与消息右键菜单增强（无损保留 Powertools 原生菜单项） |
-| `sidebar-quota` | 左侧栏底部设置行实时额度环（零额外占高）：自动跟随当前模型、点击切组、悬停查看 5h/周限额与重置倒计时，直连官方 Redux `modelQuotaApi` 与 `cloudCodeService.retrieveUserQuotaSummary` |
-| `quick-polish` | UI 精修：长消息折叠（>12 行）、模型与 `+` 菜单加宽、附件缩略图 88×88、「极速 / 完全访问」危险红警示、排队消息按钮放大（28×28px）、收紧侧栏冗余留白、补译相对时间标签与项目拖拽槽位 0 修复 |
+| `settings-page` | 在设置页挂载独立 **Agy++** 分区，支持各模块开关、配色、标题与市场翻译模型选择及译文缓存管理 |
+| `paste-mode` | Codex 风格智能粘贴：`Ctrl+V` 剥离富文本为干净纯文本，`Ctrl+Shift+V` 富文本转 GFM Markdown（动态同步 Powertools `pasteCollapse` 开关与阈值礼让） |
+| `context-menu` | 输入框紧凑右键菜单、选区「使用 Google 搜索 / 复制 / 全选」、圆角 DOM 外部链接菜单（自动同步官方默认打开方式）与空白处屏蔽孤立「复制」（无损保留 Powertools 菜单项） |
+| `sidebar-quota` | 左侧栏底部设置行实时额度环（零额外占高）：自动跟随当前模型、点击切组、悬停查看 5h/周限额与重置倒计时，直连官方 Redux `modelQuotaApi` 与 `cloudCodeService.retrieveUserQuotaSummary`（不干预 Powertools 右侧概览额度开关） |
+| `quick-polish` | UI 精修：长消息折叠（>12 行，展开态清除官方残余渐隐遮罩）、模型与 `+` 菜单加宽、附件缩略图 88×88、「极速 / 完全访问」危险红警示、排队消息按钮放大（28×28px）、收紧侧栏冗余留白、补译相对时间标签与项目拖拽槽位 0 修复 |
 | `sidebar-coloring` | 侧栏项目 / 会话着色与圆角微调，支持自定义颜色与自动分配 |
-| `title-regenerator` | 会话标题一键重新生成（直接调用 Powertools 自定义 AI 供应商，无需隐藏临时会话或拦截通知，并防止覆盖手动修改） |
-| `marketplace-translate` | 插件市场第三方插件简介与详情正文批量翻译（内置常用词典 + 磁盘缓存 + 保护品牌与代码标识符） |
+| `title-regenerator` | 会话标题一键重新生成（直接复用 Powertools 自定义 AI 供应商与免 TUN 代理运行时，无需隐藏临时会话或拦截通知，并防止覆盖手动修改） |
+| `marketplace-translate` | 插件市场第三方插件分类、简介、详情正文与技能弹窗批量翻译（支持复用 Powertools 自定义 AI 翻译与 Google 免费翻译双引擎、自动复用 Powertools 代理、外链拆字重组与本地缓存） |
 
 > **附带规则 `rules/AGENTS.md`**：安装后默认启用简体中文过程状态（`update_focus`/`update_steps`/`toolSummary`）与新会话自动起中文标题规则。如不需要，可直接删除安装目录下的 `rules/AGENTS.md`。
 
@@ -96,7 +96,7 @@ npm test
 .
 ├── lib/
 │   ├── marketplace-shared.mjs    # 插件市场静态词典与过滤规则
-│   ├── marketplace-translator.mjs# 插件市场批量翻译与磁盘缓存
+│   ├── marketplace-translator.mjs# 插件市场批量翻译（AI / Google 双引擎）与磁盘缓存
 │   ├── html-to-markdown.mjs      # 富文本粘贴转 GFM Markdown
 │   ├── settings.mjs              # 设置默认值、校验与迁移
 │   ├── title-generator.mjs       # 会话标题重新生成状态机
@@ -116,10 +116,14 @@ npm test
 
 ---
 
-## 隐私与发布说明
+## 隐私、跨插件复用与网络披露
 
-- 插件主服务仅监听本地回环地址（`127.0.0.1`），通过随机 Token 鉴权，不上传任何会话内容。
-- 仅在用户开启插件市场简介实时翻译时，才会向 Google Translate 公开接口发送待翻译的英文插件简介短语。
+- **本地回环鉴权**：Sidecar 服务仅监听 `127.0.0.1` 随机端口，采用随机 Bearer Token + 常量时间比对鉴权，零遥测。
+- **复用 Powertools 供应商与代理（零重复配置）**：为避免重复配置密钥与代理，标题重生成与插件市场 AI 翻译直接以只读方式复用本机 `agy-powertools` 已配置的自定义 AI 供应商与免 TUN 代理运行时（前端接口与日志严格脱敏，永不向前端暴露 API Key，也绝不接触 Antigravity OAuth / Refresh Token 或系统钥匙串）。
+- **外发网络请求说明**：
+  - 仅在用户主动触发「重新生成标题」时，经 Powertools 自定义供应商与代理发送压缩后的对话摘要；
+  - 仅在用户打开插件市场且启用翻译时，经 Powertools 自定义供应商（AI 模式）或经代理访问 Google Translate 公开接口（手动切换「仅 Google 翻译」模式）发送英文插件简介/详情片段；
+  - 仅在用户主动点击选区右键「使用 Google 搜索」或外链「外部浏览器」时，通过系统默认浏览器打开目标网页。
 
 ## 致谢与第三方许可声明（Acknowledgments）
 

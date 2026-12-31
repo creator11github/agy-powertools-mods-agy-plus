@@ -16,6 +16,8 @@ import { createContextMenuModule } from '../lib/modules/context-menu.js';
 import { createMarketplaceTranslateModule } from '../lib/modules/marketplace-translate.js';
 import { createPasteModeModule } from '../lib/modules/paste-mode.js';
 import { createQuickPolishModule } from '../lib/modules/quick-polish.js';
+import { createSettingsPageModule } from '../lib/modules/settings-page.js';
+import { createSettingsUiKit } from '../lib/modules/settings-ui-kit.js';
 import { createSidebarColoringModule } from '../lib/modules/sidebar-coloring.js';
 import { createSidebarQuotaModule } from '../lib/modules/sidebar-quota.js';
 import { createTitleRegeneratorModule } from '../lib/modules/title-regenerator.js';
@@ -23,6 +25,7 @@ import { shouldTranslateMarketplaceText, STATIC_MARKETPLACE_DICT } from '../lib/
 import { DEFAULT_SETTINGS, normalizeSettings } from '../lib/settings.mjs';
 import {
   extractCompactTranscriptContext,
+  loadPowertoolsProxyFetcher,
   regenerateConversationTitle,
   resolvePowertoolsTitleProvider,
   sanitizeGeneratedTitle
@@ -1634,11 +1637,11 @@ test('context-menu: restricts web link menu to explicit external http(s) links a
     const nav = makeEl('nav', {}, main);
     const ptRoot = makeEl('div', { 'data-agy-powertools-root': '1' }, fakeBody);
 
-    // 1. Explicit external http(s) links open unified web link menu
+    // 1. Explicit external http(s) links open unified Codex-matched DOM web link menu
     assert.equal(dispatchCtx(makeEl('a', { href: 'https://github.com/example/repo' }, agentResp)).panel, 'link-context-menu');
     assert.equal(dispatchCtx(makeEl('a', { href: 'http://example.com/docs' }, agentResp)).panel, 'link-context-menu');
 
-    // 2. Relative SPA links, same-origin, .invalid, non-http schemes, and sidebar external links NEVER open web link menu
+    // 2. Relative SPA links, same-origin, .invalid, non-http schemes, and sidebar external links stay suppressed (not native bare copy)
     const nonWebLinks = [
       makeEl('a', { href: '/customizations' }, sidebarNav),
       makeEl('a', { href: '/?project=1' }, sidebarList),
@@ -1806,7 +1809,7 @@ test('title-generator: requests >=2048 maxTokens with low reasoning on Gemini an
   assert.equal(fallbackCalls[1].reasoningEffort, undefined);
 });
 
-test('paste-mode: yields >=2000-char rich HTML pastes to Powertools pasteCollapse while flattening shorter ones', () => {
+test('paste-mode: dynamically yields to Powertools pasteCollapse toggle & configured threshold', () => {
   const origDoc = globalThis.document;
   const docListeners = new Map();
   globalThis.document = {
@@ -1824,10 +1827,12 @@ test('paste-mode: yields >=2000-char rich HTML pastes to Powertools pasteCollaps
       return null;
     }
   };
+  let ptPasteConfig = { pasteCollapse: true, pasteCollapseThreshold: 1200 };
   const ctx = {
     AGY_COMPOSER_DIRECT: '[data-testid="composer"]',
     AGY_COMPOSER_EXCLUDED: '[data-testid="excluded"]',
     getSettings: () => normalizeSettings({ ...DEFAULT_SETTINGS, enabled: true, codexEditExperienceEnabled: true }),
+    getPtPasteConfig: () => ptPasteConfig,
     hasRichMarkdownStructure: () => false,
     htmlToMarkdown: () => ''
   };
@@ -1852,17 +1857,20 @@ test('paste-mode: yields >=2000-char rich HTML pastes to Powertools pasteCollaps
 
   try {
     mod.mount();
-    const short = firePaste('a'.repeat(1999), '<p>hello</p>');
-    assert.equal(short.prevented, true);
-    assert.equal(short.stopped, true);
+    // With pasteCollapse=true & threshold=1200: 1199 flattened, 1200 yielded
+    const belowCustom = firePaste('a'.repeat(1199), '<p>hello</p>');
+    assert.equal(belowCustom.prevented, true);
+    assert.equal(belowCustom.stopped, true);
 
-    const exact = firePaste('a'.repeat(2000), '<p>hello</p>');
-    assert.equal(exact.prevented, false);
-    assert.equal(exact.stopped, false);
+    const atCustom = firePaste('a'.repeat(1200), '<p>hello</p>');
+    assert.equal(atCustom.prevented, false);
+    assert.equal(atCustom.stopped, false);
 
-    const medium = firePaste('a'.repeat(5000), '<p>hello</p>');
-    assert.equal(medium.prevented, false);
-    assert.equal(medium.stopped, false);
+    // With pasteCollapse=false: even 5000-char rich HTML is flattened cleanly
+    ptPasteConfig = { pasteCollapse: false, pasteCollapseThreshold: 1200 };
+    const largeWhenDisabled = firePaste('a'.repeat(5000), '<p>hello</p>');
+    assert.equal(largeWhenDisabled.prevented, true);
+    assert.equal(largeWhenDisabled.stopped, true);
   } finally {
     mod.dispose();
     globalThis.document = origDoc;
@@ -2329,5 +2337,318 @@ test('marketplace-translator AI mode: strictly uses AI without Google fallback, 
     );
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('title-generator: loadPowertoolsProxyFetcher loads Powertools proxy fetcher or falls back cleanly to global fetch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-pt-proxy-'));
+  const libDir = join(dir, 'lib');
+  mkdirSync(libDir, { recursive: true });
+  try {
+    // Missing proxy.mjs falls back cleanly to globalThis.fetch
+    const fallbackFn = await loadPowertoolsProxyFetcher({ ptPluginDir: join(dir, 'nonexistent') });
+    assert.equal(fallbackFn, globalThis.fetch);
+
+    // Present proxy.mjs with createProxyFetcher returns custom proxy-aware fetcher
+    writeFileSync(join(libDir, 'proxy.mjs'), `
+export function createProxyFetcher() {
+  return async url => ({ ok: true, json: async () => [[['代理翻译成功。', String(url)]]] });
+}
+`, 'utf8');
+    const proxyFn = await loadPowertoolsProxyFetcher({ ptPluginDir: dir });
+    assert.notEqual(proxyFn, globalThis.fetch);
+    const res = await translateMarketplaceBatch(['Translate this sentence via proxy.'], {
+      translateModel: 'google',
+      ptPluginDir: dir
+    });
+    assert.equal(res.translations['Translate this sentence via proxy.'], '代理翻译成功。');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('quick-polish: CSS clears native inline mask-image on non-collapsed user message bubbles', () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  let injectedCss = '';
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.document = {
+    addEventListener() {},
+    removeEventListener() {},
+    getElementById: () => null,
+    querySelectorAll: () => []
+  };
+  const mod = createQuickPolishModule({
+    AGY_PANEL_ATTR: 'data-agy-ext-root',
+    AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
+    ensureStyleTag(_id, css) { injectedCss = css; },
+    getSettings: () => normalizeSettings(DEFAULT_SETTINGS),
+    subscribeMutations: () => () => {}
+  });
+  try {
+    mod.mount();
+    assert.match(injectedCss, /:not\(\[data-ptmod-collapsed="true"\]\)[\s\S]*mask-image:\s*none\s*!important/);
+    assert.match(injectedCss, /\[data-ptmod-collapsed="true"\][\s\S]*mask-image:\s*linear-gradient/);
+  } finally {
+    mod.dispose();
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
+});
+
+test('sidebar-quota: does not hide Powertools overview-quota and stops polling timer when disabled', () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origLoc = globalThis.location;
+  const origSetInt = globalThis.setInterval;
+  const origClearInt = globalThis.clearInterval;
+
+  let activeIntervals = 0;
+  let nextIntId = 1;
+  const liveIntervals = new Set();
+  globalThis.setInterval = () => {
+    const id = nextIntId++;
+    liveIntervals.add(id);
+    activeIntervals = liveIntervals.size;
+    return id;
+  };
+  globalThis.clearInterval = id => {
+    liveIntervals.delete(id);
+    activeIntervals = liveIntervals.size;
+  };
+
+  let injectedCss = '';
+  globalThis.location = { pathname: '/c/1', search: '' };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.document = {
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+
+  let settings = normalizeSettings({ ...DEFAULT_SETTINGS, sidebarQuotaEnabled: true });
+  const mod = createSidebarQuotaModule({
+    AGY_PANEL_ATTR: 'data-agy-ext-root',
+    AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
+    ensureStyleTag(_id, css) { injectedCss = css; },
+    walkReactFiber() {},
+    getSettings: () => settings,
+    getQuotaSnapshot: () => null,
+    subscribeMutations: () => () => {}
+  });
+  try {
+    mod.mount();
+    assert.doesNotMatch(injectedCss, /overview-quota/);
+    assert.equal(activeIntervals, 1, 'Should use a single consolidated 60s polling interval');
+
+    settings = normalizeSettings({ ...DEFAULT_SETTINGS, sidebarQuotaEnabled: false });
+    mod.onSettingsChange(settings);
+    assert.equal(activeIntervals, 0, 'Disabling sidebarQuotaEnabled must stop polling interval');
+
+    settings = normalizeSettings({ ...DEFAULT_SETTINGS, sidebarQuotaEnabled: true });
+    mod.onSettingsChange(settings);
+    assert.equal(activeIntervals, 1, 'Re-enabling sidebarQuotaEnabled must restart polling interval');
+  } finally {
+    mod.dispose();
+    assert.equal(activeIntervals, 0);
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.location = origLoc;
+    globalThis.setInterval = origSetInt;
+    globalThis.clearInterval = origClearInt;
+  }
+});
+
+test('marketplace-translate: MutationObserver ignores sidebar & Powertools mutations on /customizations', async () => {
+  const origDoc = globalThis.document;
+  const origLoc = globalThis.location;
+  const origNodeFilter = globalThis.NodeFilter;
+  const origMO = globalThis.MutationObserver;
+
+  let moCallback = null;
+  let scanWalks = 0;
+  globalThis.NodeFilter = { SHOW_TEXT: 4 };
+  globalThis.MutationObserver = class {
+    constructor(cb) { moCallback = cb; }
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.location = { pathname: '/customizations', search: '' };
+  const fakeBody = {
+    nodeType: 1,
+    tagName: 'BODY',
+    children: [],
+    appendChild(c) { this.children.push(c); return c; },
+    querySelectorAll: () => []
+  };
+  globalThis.document = {
+    documentElement: {},
+    body: fakeBody,
+    createElement: () => ({
+      nodeType: 1, style: {}, dataset: {}, children: [],
+      setAttribute() {}, getAttribute: () => null, removeAttribute() {}, hasAttribute: () => false,
+      appendChild(c) { this.children.push(c); return c; },
+      addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], remove() {},
+      contains: () => false
+    }),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createTreeWalker() {
+      scanWalks += 1;
+      return { nextNode: () => null };
+    }
+  };
+
+  const mod = createMarketplaceTranslateModule({
+    AGY_PANEL_ATTR: 'data-agy-ext-root',
+    AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
+    STATIC_MARKETPLACE_DICT: Object.freeze({}),
+    shouldTranslateMarketplaceText,
+    ensureStyleTag() {},
+    getSettings: () => normalizeSettings(DEFAULT_SETTINGS),
+    translateMarketplaceBatch: async () => ({ ok: true, translations: {} })
+  });
+  try {
+    mod.mount();
+    await new Promise(r => setTimeout(r, 150));
+    const initialWalks = scanWalks;
+    assert.ok(moCallback, 'MutationObserver should be active on /customizations');
+
+    // Sidebar & Powertools mutations must NOT schedule extra scans
+    const sidebarTarget = { nodeType: 1, closest: sel => (sel.includes('.bg-sidebar') ? {} : null) };
+    const ptTarget = { nodeType: 1, closest: sel => (sel.includes('[data-agy-powertools-root]') ? {} : null) };
+    moCallback([{ type: 'childList', target: sidebarTarget }, { type: 'characterData', target: ptTarget }]);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(scanWalks, initialWalks, 'Ignored sidebar/Powertools mutations must not trigger re-scan');
+  } finally {
+    mod.dispose();
+    globalThis.document = origDoc;
+    globalThis.location = origLoc;
+    globalThis.NodeFilter = origNodeFilter;
+    globalThis.MutationObserver = origMO;
+  }
+});
+
+test('settings-page: mounts Agy++ tab and hides/restores native pane cleanly on dispose', () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origCreateKit = globalThis.createSettingsUiKit;
+  globalThis.createSettingsUiKit = createSettingsUiKit;
+
+  function makeEl(tag, attrs = {}) {
+    const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+    const listeners = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      style: { setProperty(k, v) { this[k] = v; }, removeProperty(k) { delete this[k]; } },
+      dataset: {},
+      parentElement: null,
+      isConnected: true,
+      _text: '',
+      value: '',
+      disabled: false,
+      get firstChild() { return el.children[0] || null; },
+      get firstElementChild() { return el.children[0] || null; },
+      get textContent() { return el._text; },
+      set textContent(v) { el._text = String(v ?? ''); if (v === '') el.children.length = 0; },
+      get className() { return attrMap.get('class') || ''; },
+      set className(v) { attrMap.set('class', String(v || '')); },
+      classList: {
+        toggle(c, force) {
+          const set = new Set((attrMap.get('class') || '').split(/\s+/).filter(Boolean));
+          if (force === undefined ? !set.has(c) : force) set.add(c);
+          else set.delete(c);
+          attrMap.set('class', [...set].join(' '));
+        }
+      },
+      setAttribute(k, v) { attrMap.set(k, String(v)); },
+      getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
+      removeAttribute(k) { attrMap.delete(k); },
+      hasAttribute(k) { return attrMap.has(k); },
+      appendChild(c) { c.parentElement = el; c.isConnected = true; el.children.push(c); return c; },
+      removeChild(c) { const i = el.children.indexOf(c); if (i >= 0) el.children.splice(i, 1); c.parentElement = null; },
+      insertBefore(n, ref) {
+        n.parentElement = el; n.isConnected = true;
+        const i = el.children.indexOf(ref);
+        if (i >= 0) el.children.splice(i, 0, n); else el.children.push(n);
+        return n;
+      },
+      remove() { if (el.parentElement) el.parentElement.removeChild(el); el.isConnected = false; },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      removeEventListener(type) { listeners.delete(type); },
+      click() { listeners.get('click')?.({ preventDefault() {}, stopPropagation() {}, target: el }); },
+      contains(other) { let c = other; while (c) { if (c === el) return true; c = c.parentElement; } return false; },
+      closest() { return null; },
+      getBoundingClientRect() { return { width: 500, height: 600, left: 0, top: 0, right: 500, bottom: 600 }; },
+      querySelector(sel) {
+        if (sel.includes('settings-nav-item-AgyPlus')) {
+          const walk = n => {
+            if (n.getAttribute?.('data-testid') === 'settings-nav-item-AgyPlus') return n;
+            for (const ch of n.children || []) { const r = walk(ch); if (r) return r; }
+            return null;
+          };
+          return walk(el);
+        }
+        return null;
+      },
+      querySelectorAll: () => []
+    };
+    return el;
+  }
+
+  const rootWrap = makeEl('div');
+  const sb = makeEl('div', { 'data-testid': 'settings-sidebar' });
+  const scrollList = makeEl('div');
+  sb.appendChild(scrollList);
+  const rightPane = makeEl('div');
+  const nativeContent = makeEl('div', { 'data-testid': 'native-settings-content' });
+  rightPane.appendChild(nativeContent);
+  rootWrap.appendChild(sb);
+  rootWrap.appendChild(rightPane);
+
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
+  globalThis.document = {
+    body: rootWrap,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: tag => makeEl(tag),
+    createElementNS: (_ns, tag) => makeEl(tag),
+    getElementById: () => null,
+    querySelector: sel => (sel === '[data-testid="settings-sidebar"]' ? sb : null),
+    querySelectorAll: () => []
+  };
+
+  const mod = createSettingsPageModule({
+    version: '1.0.0',
+    FONT_BOUNDS: { sans: { min: 11, max: 22, step: 0.5, default: 15 }, code: { min: 10, max: 20, step: 0.5, default: 13 } },
+    AGY_PANEL_ATTR: 'data-agy-ext-root',
+    AGY_PANEL_ID: 'agy-powertools-mods-agy-plus',
+    ensureStyleTag() {},
+    positionFixedOverlay() {},
+    subscribeMutations: () => () => {},
+    getSettings: () => normalizeSettings(DEFAULT_SETTINGS),
+    getAvailableModels: () => [],
+    updateSettings() {}
+  });
+  try {
+    mod.mount();
+    const navBtn = sb.querySelector('[data-testid="settings-nav-item-AgyPlus"]');
+    assert.ok(navBtn, 'Should mount Agy++ settings nav button');
+    navBtn.click();
+    assert.equal(nativeContent.getAttribute('data-ptmod-native-pane-hidden'), '1');
+
+    mod.dispose();
+    assert.equal(nativeContent.getAttribute('data-ptmod-native-pane-hidden'), null);
+  } finally {
+    mod.dispose();
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.createSettingsUiKit = origCreateKit;
   }
 });
